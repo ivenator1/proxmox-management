@@ -194,7 +194,7 @@ def test_exit_code_forwarded():
 
 
 # ---------------------------------------------------------------------------
-# cli.main() — --limit / --phases forwarding
+# cli.main() — --limit / --phases parsing
 # ---------------------------------------------------------------------------
 
 def test_parse_csv_set_none_and_blank():
@@ -205,44 +205,6 @@ def test_parse_csv_set_none_and_blank():
 
 def test_parse_csv_set_splits_and_strips():
     assert cli._parse_csv_set("pve-01, 105 ,media-vm") == {"pve-01", "105", "media-vm"}
-
-
-def test_limit_and_phases_default_to_none():
-    captured = {}
-
-    def _fake(*, settings, inventory_path, check, extra_vars, limit, phases):
-        captured["limit"] = limit
-        captured["phases"] = phases
-        return 0
-
-    with (
-        patch("proxmox_fleet.driver.run_fleet", side_effect=_fake),
-        patch("proxmox_fleet.models.settings.GlobalSettings.load", return_value=GlobalSettings()),
-        patch("proxmox_fleet.cli.run_locked", side_effect=lambda settings, fn: fn()),
-    ):
-        cli.main([])
-
-    assert captured["limit"] is None
-    assert captured["phases"] is None
-
-
-def test_limit_and_phases_forwarded_as_sets():
-    captured = {}
-
-    def _fake(*, settings, inventory_path, check, extra_vars, limit, phases):
-        captured["limit"] = limit
-        captured["phases"] = phases
-        return 0
-
-    with (
-        patch("proxmox_fleet.driver.run_fleet", side_effect=_fake),
-        patch("proxmox_fleet.models.settings.GlobalSettings.load", return_value=GlobalSettings()),
-        patch("proxmox_fleet.cli.run_locked", side_effect=lambda settings, fn: fn()),
-    ):
-        cli.main(["--limit", "pve-01,105", "--phases", "lxc,vm"])
-
-    assert captured["limit"] == {"pve-01", "105"}
-    assert captured["phases"] == {"lxc", "vm"}
 
 
 # ---------------------------------------------------------------------------

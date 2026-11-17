@@ -268,14 +268,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Propagate CLI extravars that affect driver behaviour into settings.
     settings = apply_extravar_overrides(settings, extravars)
 
-    # Explicit maintenance/audit modes are mutually exclusive with each other
-    # and with --scan/--phases (validated above); only set what was asked for.
-    mode_options: Dict[str, bool] = {}
-    if args.alloy_only:
-        mode_options["alloy_only"] = True
-    if args.housekeeping_only:
-        mode_options["housekeeping_only"] = True
-
     return run_locked(settings, lambda: driver.run_fleet(
         settings=settings,
         inventory_path=args.inventory,
@@ -283,7 +275,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         extra_vars=extravars,
         limit=_parse_csv_set(args.limit),
         phases=_parse_csv_set(args.phases),
-        **mode_options,
+        alloy_only=args.alloy_only,
+        housekeeping_only=args.housekeeping_only,
     ))
 
 

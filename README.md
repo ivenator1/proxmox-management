@@ -700,6 +700,7 @@ No Proxmox infrastructure is needed to run the tests.
 pip install -e '.[dev]'
 pytest tests/unit/ -v --cov=proxmox_fleet --cov-report=term-missing
 python -m mypy proxmox_fleet/
+# When changing driver interfaces, run `python -m mypy proxmox_fleet/` against the whole package so CLI callers outside the edited modules are checked too.
 
 # Static analysis
 ruff check proxmox_fleet/ tests/ fleet-update.py
