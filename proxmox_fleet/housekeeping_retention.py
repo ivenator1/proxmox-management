@@ -168,6 +168,10 @@ class RetentionResult:
     warnings: List[str] = field(default_factory=list)
     failed: bool = False
     findings: bool = False
+    #: The run stopped at its time budget before finishing every eligible step.
+    #: Durable progress (acknowledged policies, resolved intents, measured
+    #: counters) is preserved; this is not a failure.
+    deferred: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -182,6 +186,40 @@ def _bounded(text: Any, limit: int = 240) -> str:
 def _detail(result: PrimitiveResult) -> str:
     raw = result.stderr or result.stdout or "primitive failed"
     return _bounded(raw, 300)
+
+
+#: Reported when the caller's time budget expires before every step ran.  The
+#: run is retried on the next schedule; state is never inferred from skipping.
+DEADLINE_WARNING = (
+    "housekeeping time budget is exhausted; remaining verification, vacuum and "
+    "file pruning deferred to the next run"
+)
+
+
+def _expired(deadline: Optional[float], monotonic: Callable[[], float]) -> bool:
+    """True when the caller's absolute deadline has been reached."""
+    return deadline is not None and monotonic() >= deadline
+
+
+def _bounded_sleep(
+    sleep: Callable[[float], None],
+    deadline: Optional[float],
+    monotonic: Callable[[], float],
+    delay: float,
+) -> bool:
+    """Sleep without ever crossing ``deadline``; False once the budget is gone.
+
+    The remaining budget caps the delay, so backoff can never run past the
+    deadline.  A budget that is already spent skips the sleep entirely.
+    """
+    if deadline is None:
+        sleep(delay)
+        return True
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        return False
+    sleep(min(delay, remaining))
+    return not _expired(deadline, monotonic)
 
 
 def _sha256_text(text: str) -> str:
@@ -966,6 +1004,9 @@ class _VerificationOutcome:
     journal_ns: Optional[int]
     file_ns: Optional[int]
     warnings: List[str]
+    #: Marker polling stopped at the caller's time budget.  Nothing was proven
+    #: false; the next run re-emits and re-queries.
+    deferred: bool = False
 
 
 def _emit_and_query_markers(
@@ -981,10 +1022,15 @@ def _emit_and_query_markers(
     sleep: Callable[[float], None],
     clock_ns: Callable[[], int],
     warnings: List[str],
+    deadline: Optional[float] = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> _VerificationOutcome:
     marker = uuid.uuid4().hex
     journal_token = f"fleet-hk-{marker}"
     local: List[str] = []
+    deferred = False
+    journal_ok = False
+    file_ok: Dict[str, bool] = {}
 
     error, _ = _apply(executor, key.lxc_id, journal_marker_command(journal_token))
     if error is not None:
@@ -1026,13 +1072,21 @@ def _emit_and_query_markers(
                 )
             native: Dict[str, Any] = {}
             for attempt in range(VERIFY_ATTEMPTS):
+                if _expired(deadline, monotonic):
+                    deferred = True
+                    break
                 native = _read_native_log(
                     executor, key.lxc_id, PBS_API_ACCESS_LOG, "presence", path_token, ua_token
                 )
                 if native.get("path_token") is True or native.get("ua_token") is True:
                     break
-                if attempt < VERIFY_ATTEMPTS - 1:
-                    sleep(VERIFY_DELAY)
+                if attempt < VERIFY_ATTEMPTS - 1 and not _bounded_sleep(
+                    sleep, deadline, monotonic, VERIFY_DELAY
+                ):
+                    deferred = True
+                    break
+            if deferred:
+                break
             if native.get("path_token") is True:
                 query_token = path_token
             elif native.get("ua_token") is True:
@@ -1044,55 +1098,85 @@ def _emit_and_query_markers(
                 ])
             file_markers["pbs"] = (query_token, PBS_API_ACCESS_LOG)
 
-    emitted_ns = int(clock_ns())
-    start_ns = emitted_ns - VERIFY_LOOKBACK_NS
-    journal_ok = False
-    file_ok = {profile: False for profile in file_markers}
-    for attempt in range(VERIFY_ATTEMPTS):
-        end_ns = int(clock_ns()) + 5 * 1_000_000_000
-        if not journal_ok:
-            journal_ok = _query_marker(
-                base_url,
-                journal_marker_query(journal_token),
-                start_ns,
-                end_ns,
-                token=journal_token,
-                filename=None,
-                require_delivery=False,
-            )
-        for profile, (token, filename) in file_markers.items():
-            if file_ok[profile]:
-                continue
-            labels = (
-                _marker_labels(key, name, app="nginxproxymanager", log_kind="application")
-                if profile == "npm"
-                else _marker_labels(key, name, app="proxmox-backup", log_kind="api")
-            )
-            file_ok[profile] = _query_marker(
-                base_url,
-                file_marker_query(labels, filename, token),
-                start_ns,
-                end_ns,
-                token=token,
-                filename=filename,
-                require_delivery=True,
-            )
-        if journal_ok and all(file_ok.values()):
-            break
-        if attempt < VERIFY_ATTEMPTS - 1:
-            sleep(VERIFY_DELAY)
+    if not deferred:
+        emitted_ns = int(clock_ns())
+        start_ns = emitted_ns - VERIFY_LOOKBACK_NS
+        file_ok = {profile: False for profile in file_markers}
+        for attempt in range(VERIFY_ATTEMPTS):
+            if _expired(deadline, monotonic):
+                deferred = True
+                break
+            end_ns = int(clock_ns()) + 5 * 1_000_000_000
+            if not journal_ok:
+                journal_ok = _query_marker(
+                    base_url,
+                    journal_marker_query(journal_token),
+                    start_ns,
+                    end_ns,
+                    token=journal_token,
+                    filename=None,
+                    require_delivery=False,
+                )
+            for profile, (token, filename) in file_markers.items():
+                if file_ok[profile]:
+                    continue
+                labels = (
+                    _marker_labels(key, name, app="nginxproxymanager", log_kind="application")
+                    if profile == "npm"
+                    else _marker_labels(key, name, app="proxmox-backup", log_kind="api")
+                )
+                file_ok[profile] = _query_marker(
+                    base_url,
+                    file_marker_query(labels, filename, token),
+                    start_ns,
+                    end_ns,
+                    token=token,
+                    filename=filename,
+                    require_delivery=True,
+                )
+            if journal_ok and all(file_ok.values()):
+                break
+            if attempt < VERIFY_ATTEMPTS - 1 and not _bounded_sleep(
+                sleep, deadline, monotonic, VERIFY_DELAY
+            ):
+                deferred = True
+                break
 
     if disposable is not None:
         error, _ = _apply(executor, key.lxc_id, npm_marker_cleanup_command(disposable))
         if error is not None:
             local.append(f"could not remove the disposable NPM marker file: {error}")
 
+    if deferred:
+        local.append("delivery verification stopped at the housekeeping time budget")
+        return _VerificationOutcome(
+            ok=False,
+            journal_ok=journal_ok,
+            file_ok=all(file_ok.values()),
+            journal_ns=None,
+            file_ns=None,
+            warnings=local,
+            deferred=True,
+        )
+
     if "pbs" in recognized and file_ok.get("pbs"):
-        task_errors = _confirm_pbs_task_line(
+        task_errors, task_deferred = _confirm_pbs_task_line(
             executor, key, name, probe_files, base_url, clock_ns,
             retention_hours=retention_hours, sleep=sleep,
+            deadline=deadline, monotonic=monotonic,
         )
         local.extend(task_errors)
+        if task_deferred:
+            local.append("PBS task delivery verification stopped at the housekeeping time budget")
+            return _VerificationOutcome(
+                ok=False,
+                journal_ok=journal_ok,
+                file_ok=all(file_ok.values()),
+                journal_ns=None,
+                file_ns=None,
+                warnings=local,
+                deferred=True,
+            )
         file_ok["pbs"] = not task_errors
 
     ok = journal_ok and all(file_ok.values())
@@ -1118,25 +1202,34 @@ def _confirm_pbs_task_line(
     *,
     retention_hours: int,
     sleep: Callable[[float], None],
-) -> List[str]:
-    """Compare native and live-entry digests without exposing task text to Runner."""
+    deadline: Optional[float] = None,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> Tuple[List[str], bool]:
+    """Compare native and live-entry digests without exposing task text to Runner.
+
+    Returns ``(errors, deferred)``.  ``deferred`` reports that the poll stopped
+    at the caller's time budget before delivery could be observed either way;
+    it is never reported as a delivery failure.
+    """
     candidates = [
         wire for item in probe_files
         for wire in [_validated_wire(item)] if wire is not None and wire.log_kind == "task"
     ]
     if not candidates:
-        return ["no genuine PBS task log is available to verify live task delivery"]
+        return ["no genuine PBS task log is available to verify live task delivery"], False
     candidate = max(candidates, key=lambda wire: wire.mtime_ns)
     start_ns = int(clock_ns()) - int(retention_hours) * 3600 * 1_000_000_000
     if candidate.mtime_ns < start_ns:
-        return ["no genuine PBS task log exists inside the live retention window"]
+        return ["no genuine PBS task log exists inside the live retention window"], False
     observed = _read_native_log(executor, key.lxc_id, candidate.path, "line")
     digest = observed.get("sha256")
     if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
-        return ["a genuine PBS task line could not be fingerprinted"]
+        return ["a genuine PBS task line could not be fingerprinted"], False
     labels = _marker_labels(key, name, app="proxmox-backup", log_kind="task")
     query = file_marker_query(labels, candidate.path, "")
     for attempt in range(VERIFY_ATTEMPTS):
+        if _expired(deadline, monotonic):
+            return [], True
         try:
             payload = _http.get_json(loki_query_url(
                 base_url, query, start_ns, int(clock_ns()) + 5_000_000_000, limit=100
@@ -1153,12 +1246,14 @@ def _confirm_pbs_task_line(
                 for value in stream.get("values", []):
                     if isinstance(value, list) and len(value) == 2 and isinstance(value[1], str):
                         if hashlib.sha256(value[1].encode("utf-8")).hexdigest() == digest:
-                            return []
+                            return [], False
         except (ValueError, TypeError, AttributeError, OSError):
             pass
-        if attempt < VERIFY_ATTEMPTS - 1:
-            sleep(VERIFY_DELAY)
-    return ["genuine PBS task delivery is not queryable by packed filename; deletion paused"]
+        if attempt < VERIFY_ATTEMPTS - 1 and not _bounded_sleep(
+            sleep, deadline, monotonic, VERIFY_DELAY
+        ):
+            return [], True
+    return ["genuine PBS task delivery is not queryable by packed filename; deletion paused"], False
 
 
 # --------------------------------------------------------------------------- #
@@ -1176,20 +1271,25 @@ def _manifest_gate(state: InitialManifestState) -> Optional[str]:
     return None
 
 
-def _legacy_missing_intents(store: CheckpointStore, key: GuestKey) -> List[PruneIntent]:
-    """Terminal conflicts deliberately recorded as an already-missing source.
+def _deferred_result(
+    *,
+    changed: bool,
+    bytes_reclaimed: int,
+    files_pruned: int,
+    warnings: List[str],
+) -> RetentionResult:
+    """Normal (non-failure) stop at the caller's time budget.
 
-    Only the exact legacy detail ``file is missing`` qualifies.  These, plus
-    still-pending intents, stay eligible for an independently authorized
-    re-observation — never a wholesale conflict reset — so an interrupted
-    quarantine whose source *and* quarantine paths are now absent can finally
-    resolve without inventing a deletion.
+    Every branch below resolves a sent batch or a real failure before it could
+    reach a budget check, so an actual failure never becomes a deferred result.
     """
-    return [
-        intent
-        for intent in store.prune_intents(key)
-        if intent.state == "conflict" and intent.detail == LEGACY_MISSING_DETAIL
-    ]
+    return RetentionResult(
+        changed=changed,
+        bytes_reclaimed=bytes_reclaimed,
+        files_pruned=files_pruned,
+        warnings=_dedup(list(warnings) + [DEADLINE_WARNING]),
+        deferred=True,
+    )
 
 
 @dataclass(frozen=True)
@@ -1309,8 +1409,17 @@ def apply_guest_retention(
     dry_run: bool = False,
     sleep: Callable[[float], None] = time.sleep,
     clock_ns: Callable[[], int] = time.time_ns,
+    deadline: Optional[float] = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> RetentionResult:
     """Tighten local retention and prune acknowledged closed file logs.
+
+    ``deadline`` is an absolute time on ``monotonic`` (injectable for tests).
+    When it is reached before an expensive step, every remaining step is
+    deferred: accumulated counters and durable gate/intent state are returned
+    unchanged, ``deferred`` is set and the result is not a failure.  Marker
+    polling and backoff never sleep past the deadline, and a helper batch whose
+    result has already been requested is always fully resolved first.
 
     ``archive_profiles`` is the required immutable legacy-archive eligibility
     derived from the resolved default-complete logging selection.  It further
@@ -1336,6 +1445,10 @@ def apply_guest_retention(
                 warnings + [f"guest {key.lxc_id} is stopped or a template; retention skipped"]
             )
         )
+    if _expired(deadline, monotonic):
+        return _deferred_result(
+            changed=False, bytes_reclaimed=0, files_pruned=0, warnings=warnings
+        )
 
     recognized = set(probe.recognized)
     eligible = _eligible_archive_profiles(recognized, archive_profiles)
@@ -1346,14 +1459,26 @@ def apply_guest_retention(
     try:
         manifest = store.initial_manifest_state(key)
         stored = store.delivery_verification(key)
-        open_intents = store.open_prune_intents(key) + _legacy_missing_intents(store, key)
+        # One ordered scan supplies every intent view this run needs: pending
+        # intents replay first, then terminal conflicts whose exact recorded
+        # detail is the legacy missing-file observation.  That is the same
+        # membership the former separate queries produced, without scanning
+        # the table three times or changing the schema.
+        intents = store.prune_intents(key)
+        open_intents = [
+            intent for intent in intents if intent.state == "pending"
+        ] + [
+            intent
+            for intent in intents
+            if intent.state == "conflict" and intent.detail == LEGACY_MISSING_DETAIL
+        ]
         # Durable evidence of this policy's own completed deletions: a covered
         # source absent under one of these exact identities is expected, never
         # a finding.  Same-run successes are added as their outcomes are read.
         # ``absent`` intents are included: they are an exact, authorized,
         # already-observed-absent tuple (deletion origin recorded as unknown).
         owned_deletions: Set[_OwnedDeletion] = set()
-        for intent in store.prune_intents(key):
+        for intent in intents:
             identity = (
                 _intent_owned_deletion(intent)
                 if intent.state in ("done", "absent")
@@ -1429,6 +1554,10 @@ def apply_guest_retention(
             failed=True,
         )
 
+    if _expired(deadline, monotonic):
+        return _deferred_result(
+            changed=False, bytes_reclaimed=0, files_pruned=0, warnings=warnings
+        )
     ready, ready_detail = loki_ready(base_url)
     if not ready:
         return RetentionResult(
@@ -1452,6 +1581,10 @@ def apply_guest_retention(
     )
     outcome: Optional[_VerificationOutcome] = None
     if not reused:
+        if _expired(deadline, monotonic):
+            return _deferred_result(
+                changed=False, bytes_reclaimed=0, files_pruned=0, warnings=warnings
+            )
         outcome = _emit_and_query_markers(
             executor,
             settings,
@@ -1464,8 +1597,14 @@ def apply_guest_retention(
             sleep=sleep,
             clock_ns=clock_ns,
             warnings=warnings,
+            deadline=deadline,
+            monotonic=monotonic,
         )
         warnings = _dedup(warnings + list(outcome.warnings))
+        if outcome.deferred:
+            return _deferred_result(
+                changed=False, bytes_reclaimed=0, files_pruned=0, warnings=warnings
+            )
         if not outcome.ok:
             reasons = []
             if not outcome.journal_ok:
@@ -1484,6 +1623,10 @@ def apply_guest_retention(
                 failed=True,
             )
 
+    if _expired(deadline, monotonic):
+        return _deferred_result(
+            changed=False, bytes_reclaimed=0, files_pruned=0, warnings=warnings
+        )
     ready, ready_detail = loki_ready(base_url)
     if not ready:
         return RetentionResult(
@@ -1496,6 +1639,11 @@ def apply_guest_retention(
     journald_content = native.journald_policy_content(settings)
     desired_journald = _sha256_text(journald_content)
     if probe.policy_sha256.get("journald", "") != desired_journald:
+        if _expired(deadline, monotonic):
+            return _deferred_result(
+                changed=changed, bytes_reclaimed=bytes_reclaimed, files_pruned=0,
+                warnings=warnings,
+            )
         error, _ = _run_commands(executor, key.lxc_id, native.journald_policy_commands(settings))
         if error is not None:
             return RetentionResult(
@@ -1509,6 +1657,11 @@ def apply_guest_retention(
     # -- NPM hourly rotation cutover ---------------------------------------- #
     npm_managed_content: Optional[str] = None
     if "npm" in eligible:
+        if _expired(deadline, monotonic):
+            return _deferred_result(
+                changed=changed, bytes_reclaimed=bytes_reclaimed, files_pruned=0,
+                warnings=warnings,
+            )
         npm_changed, npm_managed_content, npm_error = _apply_npm_cutover(
             executor, key
         )
@@ -1523,6 +1676,11 @@ def apply_guest_retention(
             changed = True
 
     # Never infer observed policy/permissions from the commands we attempted.
+    if _expired(deadline, monotonic):
+        return _deferred_result(
+            changed=changed, bytes_reclaimed=bytes_reclaimed, files_pruned=0,
+            warnings=warnings,
+        )
     try:
         probe_for_prune = probe_housekeeping(executor, key.lxc_id)
     except Exception as exc:
@@ -1544,13 +1702,23 @@ def apply_guest_retention(
             "owned retention policies were not observed after configuration; deletion paused"
         ]), failed=True)
     if outcome is None and current_hashes != hashes:
+        if _expired(deadline, monotonic):
+            return _deferred_result(
+                changed=changed, bytes_reclaimed=bytes_reclaimed, files_pruned=0,
+                warnings=warnings,
+            )
         outcome = _emit_and_query_markers(
             executor, settings, key, name, fresh_eligible, base_url,
             retention_hours=int(settings.housekeeping_local_retention_hours),
             probe_files=probe_for_prune.files, sleep=sleep, clock_ns=clock_ns,
-            warnings=warnings,
+            warnings=warnings, deadline=deadline, monotonic=monotonic,
         )
         warnings.extend(outcome.warnings)
+        if outcome.deferred:
+            return _deferred_result(
+                changed=changed, bytes_reclaimed=bytes_reclaimed, files_pruned=0,
+                warnings=warnings,
+            )
         if not outcome.ok:
             return RetentionResult(changed=changed, warnings=_dedup(warnings + [
                 "delivery verification failed after policy changes; deletion paused"
@@ -1567,7 +1735,10 @@ def apply_guest_retention(
             "current delivery verification or scoped permissions do not match; deletion paused"
         ]), failed=True)
 
+    vacuum_sent = False
     for command in native.journal_vacuum_commands(settings):
+        if _expired(deadline, monotonic):
+            break
         authorization = _authorize_deletion(
             executor, store, key, settings, effective_alloy, probe_for_prune, required_hashes,
             archive_profiles=archive_profiles, now_ns=int(clock_ns()),
@@ -1581,6 +1752,16 @@ def apply_guest_retention(
             return RetentionResult(changed=changed, warnings=_dedup(warnings + [
                 f"journal vacuum failed: {error}"
             ]), failed=True)
+        vacuum_sent = True
+    # A vacuum command that was already sent must be measured before any
+    # deferral: the next run starts from the shrunk journal, so skipping this
+    # probe would drop the reclaimed delta from both ``bytes_reclaimed`` and
+    # ``changed`` forever.  Skipping the probe is only safe when nothing ran.
+    if not vacuum_sent and _expired(deadline, monotonic):
+        return _deferred_result(
+            changed=changed, bytes_reclaimed=bytes_reclaimed, files_pruned=0,
+            warnings=warnings,
+        )
     try:
         after_vacuum = probe_housekeeping(executor, key.lxc_id)
     except Exception as exc:
@@ -1597,6 +1778,11 @@ def apply_guest_retention(
             warnings=_dedup(warnings + ["policy or scoped permissions changed during vacuum; file pruning paused"]),
             failed=True)
     probe_for_prune = after_vacuum
+    if _expired(deadline, monotonic):
+        return _deferred_result(
+            changed=changed, bytes_reclaimed=bytes_reclaimed, files_pruned=0,
+            warnings=warnings,
+        )
     authorization = _authorize_deletion(
         executor, store, key, settings, effective_alloy, probe_for_prune, required_hashes,
         archive_profiles=archive_profiles,
@@ -1616,6 +1802,13 @@ def apply_guest_retention(
     recovered_bytes = 0
     cutoff_ns = int(clock_ns()) - int(settings.housekeeping_local_retention_hours) * 3600 * 1_000_000_000
     for offset in range(0, len(open_intents), 128):
+        if _expired(deadline, monotonic):
+            return _deferred_result(
+                changed=changed or recovered_bytes > 0,
+                bytes_reclaimed=bytes_reclaimed + recovered_bytes,
+                files_pruned=recovered_files,
+                warnings=warnings + new_warnings,
+            )
         chunk = open_intents[offset:offset + 128]
         recovery_batch: List[Tuple[PruneIntent, Dict[str, Any]]] = []
         for intent in chunk:
@@ -1686,6 +1879,13 @@ def apply_guest_retention(
                 files_pruned=recovered_files,
                 warnings=_dedup(warnings + new_warnings + [recovery_gate.blocked]), failed=True,
             )
+        if _expired(deadline, monotonic):
+            return _deferred_result(
+                changed=changed or recovered_bytes > 0,
+                bytes_reclaimed=bytes_reclaimed + recovered_bytes,
+                files_pruned=recovered_files,
+                warnings=warnings + new_warnings,
+            )
         batch_bytes, batch_files, recovery_failed = _run_prune(
             executor, store, key, recovery_batch, new_warnings, owned_deletions
         )
@@ -1703,6 +1903,13 @@ def apply_guest_retention(
     # The pre-recovery probe still lists files this run just deleted; re-observe
     # so candidates reflect the post-recovery filesystem and the identities this
     # run resolved are recognized instead of reported missing.
+    if _expired(deadline, monotonic):
+        return _deferred_result(
+            changed=changed or recovered_bytes > 0,
+            bytes_reclaimed=bytes_reclaimed,
+            files_pruned=recovered_files,
+            warnings=warnings + new_warnings,
+        )
     try:
         probe_for_prune = probe_housekeeping(executor, key.lxc_id)
     except Exception as exc:
@@ -1710,6 +1917,13 @@ def apply_guest_retention(
             files_pruned=recovered_files, warnings=_dedup(warnings + new_warnings + [
                 f"cannot observe current deletion state ({type(exc).__name__}); remaining files retained"
             ]), failed=True)
+    if _expired(deadline, monotonic):
+        return _deferred_result(
+            changed=changed or recovered_bytes > 0,
+            bytes_reclaimed=bytes_reclaimed,
+            files_pruned=recovered_files,
+            warnings=warnings + new_warnings,
+        )
     authorization = _authorize_deletion(
         executor, store, key, settings, effective_alloy, probe_for_prune, required_hashes,
         archive_profiles=archive_profiles,
@@ -1723,6 +1937,13 @@ def apply_guest_retention(
     new_warnings.extend(authorization.warnings)
     pruned_files = 0
     for offset in range(0, len(candidates), 128):
+        if _expired(deadline, monotonic):
+            return _deferred_result(
+                changed=changed or recovered_bytes > 0,
+                bytes_reclaimed=bytes_reclaimed,
+                files_pruned=pruned_files + recovered_files,
+                warnings=warnings + new_warnings,
+            )
         try:
             current_probe = probe_housekeeping(executor, key.lxc_id)
         except Exception as exc:
@@ -1741,6 +1962,15 @@ def apply_guest_retention(
             return RetentionResult(changed=changed, bytes_reclaimed=bytes_reclaimed,
                 files_pruned=pruned_files + recovered_files,
                 warnings=_dedup(warnings + new_warnings + [batch_gate.blocked]), failed=True)
+        if _expired(deadline, monotonic):
+            # No intent exists for this batch yet, so stopping here cannot
+            # abandon in-flight quarantine state; next run plans it afresh.
+            return _deferred_result(
+                changed=changed or recovered_bytes > 0,
+                bytes_reclaimed=bytes_reclaimed,
+                files_pruned=pruned_files + recovered_files,
+                warnings=warnings + new_warnings,
+            )
         batch = _record_prune_intents(store, key, batch_gate.candidates)
         batch_bytes, batch_files, prune_failed = _run_prune(
             executor, store, key, batch, new_warnings, owned_deletions

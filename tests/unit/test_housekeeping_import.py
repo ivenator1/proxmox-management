@@ -54,6 +54,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             status, retry_after = server.script.pop(0)
         else:
             status, retry_after = server.default, None
+        hook = server.on_request
+        if hook is not None:
+            # Runs before the response is written, so the client observes the
+            # effect (e.g. an advanced fake clock) as soon as the push returns.
+            hook()
         self.send_response(status)
         if retry_after is not None:
             self.send_header("Retry-After", str(retry_after))
@@ -64,8 +69,26 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class FakeMonotonic:
+    """Fake monotonic clock the HTTP server advances between push attempts."""
+
+    def __init__(self, start: float = 0.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 class LokiServer:
-    def __init__(self, script: Optional[List[Tuple[int, Optional[int]]]] = None, default: int = 204) -> None:
+    def __init__(
+        self,
+        script: Optional[List[Tuple[int, Optional[int]]]] = None,
+        default: int = 204,
+        on_request: Optional[Any] = None,
+    ) -> None:
         self.requests: List[Tuple[str, bytes, Dict[str, str]]] = []
         self.script = list(script or [])
         self.default = default
@@ -73,6 +96,7 @@ class LokiServer:
         self.httpd.requests = self.requests
         self.httpd.script = self.script
         self.httpd.default = self.default
+        self.httpd.on_request = on_request
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     @property
@@ -1781,6 +1805,8 @@ def test_pending_body_and_tombstone_survive_crash_until_acknowledged(env):
 PBS_TASK_ROOT = "/var/log/proxmox-backup/tasks"
 OLD_UPID = "UPID:pbs:000000E6:00001AD4:00000008:69EF5DD5:backup:ct-100:root@pam:"
 NEW_UPID = "UPID:pbs:000000F5:00003BD7:000004D2:6AC8D749:backup:ct-101:root@pam:"
+OTHER_UPID = "UPID:pbs:00000104:00004C41:0000057E:6AD8E1F2:verify:ct-102:root@pam:"
+LATER_UPID = "UPID:pbs:0000010E:00005A2B:0000062A:6AE9A55C:gc:ct-103:root@pam:"
 
 
 def _task_path(fanout: str, upid: str) -> str:
@@ -1817,6 +1843,8 @@ def _poison_reassigned(
     old_record,
     new_path: str,
     proof: str,
+    intent_id: str = "poison-1",
+    mtime_ns: Optional[int] = None,
 ) -> None:
     """Reproduce the bug's rewrite of a canonical PBS task row onto a new task."""
     st = os.stat(guest / new_path.lstrip("/"))
@@ -1854,21 +1882,21 @@ def _poison_reassigned(
     )
     digest = "0" * 64 if proof == "mismatch" else old_record.digest
     intent = PruneIntent(
-        intent_id="poison-1",
+        intent_id=intent_id,
         key=KEY,
         path=old_path,
-        quarantine_path="/var/tmp/fleet-housekeeping-quarantine/poison-1",
+        quarantine_path=f"/var/tmp/fleet-housekeeping-quarantine/{intent_id}",
         device=old_record.device,
         inode=old_record.inode,
         size=provenance.complete_size,
-        mtime_ns=old_record.mtime_ns,
+        mtime_ns=old_record.mtime_ns if mtime_ns is None else mtime_ns,
         source_id=old_id,
         digest=digest,
         state="pending",
     )
     store.record_prune_intent(intent)
     if proof in ("done", "absent"):
-        store.resolve_prune_intent("poison-1", proof)
+        store.resolve_prune_intent(intent_id, proof)
 
 
 @pytest.mark.parametrize("new_data", [b"unrelated-new-task\nsecond-line\n", b"old-task-alpha\nold-task-beta\n"])
@@ -2088,6 +2116,118 @@ def test_task_archive_capsule_repairs_without_inferring_owned_deletion(env, proo
     assert _reconstruct(_iter_entries(second)) == new_data
 
 
+def test_multiple_reassigned_task_rows_repair_independently(env):
+    """Two poisoned PBS task rows recover from their own capsules in one pass.
+
+    Also pins the capsule-selection contract: a later duplicate capsule for the
+    same canonical path still resolves to the first encountered capsule, so the
+    one-pass index cannot change recovered identity.
+    """
+    guest, _spool, executor, store = env
+    first_path = _task_path("D4", OLD_UPID)
+    second_path = _task_path("D5", OTHER_UPID)
+    first_data = b"first-old-task\nline-two\n"
+    second_data = b"second-old-task\n"
+    _write(guest, first_path, first_data)
+    _write(guest, second_path, second_data)
+    with LokiServer() as server:
+        first = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="pbs-ct",
+            files=[
+                _wire(guest, first_path, profile="pbs", log_kind="task"),
+                _wire(guest, second_path, profile="pbs", log_kind="task"),
+            ],
+            sleep=lambda _s: None,
+        )
+    assert first.failed is False
+
+    first_id = hi.base_source_id("pbs", "task", first_path)
+    second_id = hi.base_source_id("pbs", "task", second_path)
+    first_old = store.source(KEY, first_id)
+    second_old = store.source(KEY, second_id)
+    assert first_old is not None and first_old.digest is not None
+    assert second_old is not None and second_old.digest is not None
+
+    new_first_path = _task_path("E7", NEW_UPID)
+    new_second_path = _task_path("E8", LATER_UPID)
+    new_first_data = b"impostor-one\n"
+    new_second_data = b"impostor-two\nsecond-line\n"
+    _reuse_inode(guest, first_path, new_first_path, new_first_data)
+    _reuse_inode(guest, second_path, new_second_path, new_second_data)
+    _poison_reassigned(
+        guest, store, old_path=first_path, old_id=first_id, old_record=first_old,
+        new_path=new_first_path, proof="done", intent_id="poison-1",
+    )
+    _poison_reassigned(
+        guest, store, old_path=second_path, old_id=second_id, old_record=second_old,
+        new_path=new_second_path, proof="pending", intent_id="poison-2",
+    )
+    # Deliberately identical identity proof, only the mtime differs and it was
+    # recorded later: encounter order must keep the original capsule.
+    store.record_prune_intent(
+        PruneIntent(
+            intent_id="poison-1-decoy",
+            key=KEY,
+            path=first_path,
+            quarantine_path="/var/tmp/fleet-housekeeping-quarantine/poison-1-decoy",
+            device=first_old.device,
+            inode=first_old.inode,
+            size=sources.SourceProvenance.parse(first_old.provenance).complete_size,
+            mtime_ns=first_old.mtime_ns + 1,
+            source_id=first_id,
+            digest=first_old.digest,
+            state="pending",
+        )
+    )
+
+    with LokiServer() as server:
+        repaired = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="pbs-ct",
+            files=[
+                _wire(guest, new_first_path, profile="pbs", log_kind="task"),
+                _wire(guest, new_second_path, profile="pbs", log_kind="task"),
+            ],
+            sleep=lambda _s: None,
+        )
+    assert repaired.failed is False
+
+    restored_first = store.source(KEY, first_id)
+    restored_second = store.source(KEY, second_id)
+    for restored, canonical, original, expect_absent in (
+        (restored_first, first_path, first_old, True),
+        (restored_second, second_path, second_old, False),
+    ):
+        assert restored is not None
+        assert restored.path == canonical
+        assert restored.digest == original.digest
+        provenance = sources.SourceProvenance.parse(restored.provenance)
+        assert provenance.complete is True and provenance.coverage_conflict is False
+        assert restored.absent is expect_absent
+    assert restored_first.mtime_ns == first_old.mtime_ns
+    assert store.prune_intent("poison-1").state == "done"
+    assert store.prune_intent("poison-2").state == "pending"
+    assert store.prune_intent("poison-1-decoy").state == "pending"
+
+    first_new_id = hi.base_source_id("pbs", "task", new_first_path)
+    second_new_id = hi.base_source_id("pbs", "task", new_second_path)
+    assert first_new_id != first_id and second_new_id != second_id
+    for source_id, data in ((first_new_id, new_first_data), (second_new_id, new_second_data)):
+        record = store.source(KEY, source_id)
+        assert record is not None and record.acknowledged
+        assert record.digest == hashlib.sha256(data).hexdigest()
+
+    assert {row["path"] for row in repaired.covered_files} == {new_first_path, new_second_path}
+    # Group by filename and compare byte-exactly: each impostor is archived
+    # whole under its own identity, with no swapped or duplicated content.
+    grouped: Dict[str, bytearray] = {}
+    for entry in _iter_entries(server):
+        grouped.setdefault(entry["filename"], bytearray()).extend(_reconstruct([entry]))
+    assert {path: bytes(data) for path, data in grouped.items()} == {
+        new_first_path: new_first_data,
+        new_second_path: new_second_data,
+    }
+
+
 def test_poisoned_task_row_with_mismatching_proof_stays_blocked(env):
     """A mismatching capsule is not proof: the row is never guessed at."""
     guest, _spool, executor, store = env
@@ -2194,3 +2334,229 @@ def test_pbs_task_compression_preserves_logical_identity_without_replay(
     assert store.source(KEY, old.source_id).acknowledged
     covered = next(item for item in second.covered_files if item["path"] == compressed_path)
     assert covered["sha256"] == hashlib.sha256(encoded).hexdigest()
+
+
+# --------------------------------------------------------------------------- #
+# Run deadline: bounded time, deferred (never failed) progress
+# --------------------------------------------------------------------------- #
+
+
+def test_run_deadline_defers_then_resumes_without_gap_or_duplicates(env):
+    """An expired run stops between pushed batches; the next run continues."""
+    guest, _spool, executor, store = env
+    payload = b"".join(f"deadline-line-{i:06d}-{'z' * 70}\n".encode() for i in range(20000))
+    _write(guest, "/data/logs/access.log.1", payload)
+    wire = _wire(guest, "/data/logs/access.log.1")
+    clock = FakeMonotonic()
+
+    with LokiServer(on_request=lambda: clock.advance(1000.0)) as server:
+        deferred = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None, deadline=10.0, monotonic=clock,
+        )
+    assert deferred.failed is False
+    assert deferred.pending is True
+    assert deferred.covered_files == []
+    assert any("deadline" in warning for warning in deferred.warnings)
+    # Durable progress is exactly the acknowledged prefix: no unsent body is
+    # left behind and no unacknowledged offset moved.
+    assert 0 < deferred.bytes_archived < len(payload)
+    assert store.pending_batch(KEY) is None
+    assert store.initial_manifest_state(KEY).acknowledged == 0
+    partial = next(record for record in store.sources(KEY) if record.path == "/data/logs/access.log.1")
+    assert 0 < partial.decoded_offset < len(payload)
+    assert partial.acknowledged is False
+    first_pass = _reconstruct(_iter_entries(server))
+    assert first_pass and payload.startswith(first_pass)
+    assert len(first_pass) == partial.decoded_offset
+
+    with LokiServer() as server2:
+        done = hi.import_guest_logs(
+            executor, _settings(server2.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert done.failed is False and done.pending is False
+    # Concatenating both runs reproduces the file exactly: no gap, no replay.
+    assert first_pass + _reconstruct(_iter_entries(server2)) == payload
+    final = next(record for record in store.sources(KEY) if record.path == "/data/logs/access.log.1")
+    assert final.decoded_offset == len(payload)
+    assert final.acknowledged is True
+    assert final.digest == hashlib.sha256(payload).hexdigest()
+    assert {row["path"] for row in done.covered_files} == {"/data/logs/access.log.1"}
+
+
+def test_run_deadline_preserves_pending_body_for_exact_resume(env):
+    """An expiry during retry keeps the saved body byte-identical and unACKed."""
+    guest, _spool, executor, store = env
+    payload = b"alpha\nbeta\ngamma\n"
+    _write(guest, "/data/logs/access.log.1", payload)
+    wire = _wire(guest, "/data/logs/access.log.1")
+    with LokiServer(script=[(503, None), (503, None), (503, None)]) as server:
+        first = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert first.pending is True and first.failed is True
+    saved = store.pending_batch(KEY)
+    assert saved is not None
+
+    clock = FakeMonotonic()
+    with LokiServer(script=[(503, None)], on_request=lambda: clock.advance(1000.0)) as server2:
+        deferred = hi.import_guest_logs(
+            executor, _settings(server2.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None, deadline=10.0, monotonic=clock,
+        )
+    assert deferred.failed is False
+    assert deferred.pending is True
+    assert any("deadline" in warning for warning in deferred.warnings)
+    assert len(server2.requests) == 1  # the expired retry never reaches Loki
+    retained = store.pending_batch(KEY)
+    assert retained is not None
+    assert retained.batch_id == saved.batch_id
+    assert retained.body == saved.body
+    assert retained.progress == saved.progress
+    assert retained.created_ns == saved.created_ns
+    assert store.initial_manifest_state(KEY).acknowledged == 0
+    assert deferred.covered_files == []
+
+    with LokiServer() as server3:
+        done = hi.import_guest_logs(
+            executor, _settings(server3.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert done.failed is False and done.pending is False
+    assert server3.requests[0][1] == saved.body  # exact body resumed first
+    assert _reconstruct(_iter_entries(server3)) == payload
+    assert store.pending_batch(KEY) is None
+    assert store.initial_manifest_state(KEY).acknowledged == 1
+    assert {row["path"] for row in done.covered_files} == {"/data/logs/access.log.1"}
+
+
+def test_expired_run_defers_before_capture_and_leaves_no_state(env):
+    """An already-spent deadline starts nothing, then the next run catches up."""
+    guest, _spool, executor, store = env
+    _write(guest, "/data/logs/access.log.1", b"alpha\n")
+    wire = _wire(guest, "/data/logs/access.log.1")
+    with LokiServer() as server:
+        deferred = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None, deadline=0.0, monotonic=lambda: 5.0,
+        )
+    assert deferred.failed is False
+    assert deferred.pending is True
+    assert deferred.bytes_archived == 0
+    assert deferred.covered_files == []
+    assert any("deadline" in warning for warning in deferred.warnings)
+    assert executor.capture_calls == 0
+    assert server.requests == []
+    assert store.capture_intent(KEY) is None
+    assert store.pending_batch(KEY) is None
+    assert list(store.sources(KEY)) == []
+
+    with LokiServer() as server2:
+        done = hi.import_guest_logs(
+            executor, _settings(server2.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert done.failed is False and done.pending is False
+    assert _reconstruct(_iter_entries(server2)) == b"alpha\n"
+    assert {row["path"] for row in done.covered_files} == {"/data/logs/access.log.1"}
+
+
+def test_final_deadline_capped_attempt_defers_pending(env):
+    """Exhausting retries on a deadline-capped timeout defers the exact body."""
+    guest, _spool, executor, store = env
+    payload = b"alpha\nbeta\ngamma\n"
+    _write(guest, "/data/logs/access.log.1", payload)
+    wire = _wire(guest, "/data/logs/access.log.1")
+    clock = FakeMonotonic()
+    attempts: List[int] = []
+
+    def expire_on_final_attempt() -> None:
+        attempts.append(1)
+        if len(attempts) == hi.PUSH_MAX_ATTEMPTS:
+            clock.advance(1000.0)
+
+    with LokiServer(
+        script=[(503, None)] * hi.PUSH_MAX_ATTEMPTS,
+        on_request=expire_on_final_attempt,
+    ) as server:
+        deferred = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None, deadline=10.0, monotonic=clock,
+        )
+    assert deferred.failed is False
+    assert deferred.pending is True
+    assert any("deadline" in warning for warning in deferred.warnings)
+    assert len(attempts) == hi.PUSH_MAX_ATTEMPTS
+    saved = store.pending_batch(KEY)
+    assert saved is not None
+    # Every attempt re-sent the identical saved body and none was acknowledged.
+    assert {body for _path, body, _headers in server.requests} == {saved.body}
+    assert store.initial_manifest_state(KEY).acknowledged == 0
+    assert deferred.covered_files == []
+
+    with LokiServer() as second:
+        done = hi.import_guest_logs(
+            executor, _settings(second.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert done.failed is False and done.pending is False
+    assert second.requests[0][1] == saved.body
+    assert _reconstruct(_iter_entries(second)) == payload
+    assert store.pending_batch(KEY) is None
+    assert store.initial_manifest_state(KEY).acknowledged == 1
+
+
+def test_all_acknowledged_release_expiry_is_not_pending(env):
+    """Optional spool cleanup must not turn a complete run into pending work."""
+    guest, _spool, executor, store = env
+    _write(guest, "/data/logs/access.log.1", b"alpha\n")
+    wire = _wire(guest, "/data/logs/access.log.1")
+    clock = FakeMonotonic()
+
+    with LokiServer(on_request=lambda: clock.advance(1000.0)) as server:
+        result = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None, deadline=10.0, monotonic=clock,
+        )
+    # A 204 that lands after the clock crossed still commits, and the completed
+    # suite is not reported as unfinished backfill just because cleanup expired.
+    assert result.failed is False
+    assert result.pending is False
+    assert {row["path"] for row in result.covered_files} == {"/data/logs/access.log.1"}
+    assert store.initial_manifest_state(KEY).acknowledged == 1
+    intent = store.capture_intent(KEY)
+    assert intent is not None
+    blobs = store.captured_blobs(KEY, intent.capture_id)
+    assert blobs and all(blob.released is False for blob in blobs)
+    assert all(Path(blob.blob_path).exists() for blob in blobs)
+
+    with LokiServer() as second:
+        repeated = hi.import_guest_logs(
+            executor, _settings(second.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert repeated.failed is False and repeated.pending is False
+    assert second.requests == []  # nothing replayed
+    assert all(blob.released for blob in store.captured_blobs(KEY, intent.capture_id))
+    assert _reconstruct(_iter_entries(server)) == b"alpha\n"
+
+
+def test_real_4xx_remains_failure_when_clock_expires(env):
+    """A genuine rejection stays a failure even after the fake clock expires."""
+    guest, _spool, executor, store = env
+    _write(guest, "/data/logs/access.log.1", b"alpha\n")
+    wire = _wire(guest, "/data/logs/access.log.1")
+    clock = FakeMonotonic()
+    with LokiServer(script=[(400, None)], on_request=lambda: clock.advance(1000.0)) as server:
+        result = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None, deadline=10.0, monotonic=clock,
+        )
+    assert result.failed is True
+    assert result.pending is False
+    assert result.covered_files == []
+    assert len(server.requests) == 1
+    assert store.pending_batch(KEY) is not None  # exact body retained for repair
+    assert store.initial_manifest_state(KEY).acknowledged == 0

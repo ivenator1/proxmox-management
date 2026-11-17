@@ -202,6 +202,11 @@ housekeeping_cache_interval_hours: 24
 # Max acknowledged archive payload per NPM/PBS guest per run (MiB); import
 # resumes on later runs until every initial file prefix is acknowledged.
 housekeeping_backfill_budget_mb: 1024
+# Cooperative elapsed-time limit shared by the maintenance-only pass, including
+# discovery. Guests receive fair shares of the remaining time; unfinished work
+# resumes from acknowledged checkpoints. Must be 1–1200 seconds, leaving time
+# for reporting before the installed service's 1800-second hard timeout.
+housekeeping_run_budget_seconds: 1200
 # Bare LXC ids apply fleet-wide; qualify cluster/ID for one cluster. Matches
 # matches_any() like the other exclusion lists.
 lxc_housekeeping_exclude_list: []

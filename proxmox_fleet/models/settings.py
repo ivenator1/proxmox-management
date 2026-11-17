@@ -102,6 +102,11 @@ class GlobalSettings(BaseModel):
     housekeeping_cache_interval_hours: int = Field(default=24, gt=0)
     # Maximum acknowledged archive payload per guest per run (import resumes).
     housekeeping_backfill_budget_mb: int = Field(default=1024, gt=0)
+    # Wall-clock cap for one housekeeping pass (discovery through every guest
+    # attempt). The scheduled service's hard timeout is 1800s, so the default
+    # and maximum leave 600s for the timer slice's start jitter, history/notify
+    # and teardown; the hard timeout is never exceeded.
+    housekeeping_run_budget_seconds: int = Field(default=1200, gt=0, le=1200)
     lxc_housekeeping_exclude_list: List[str] = Field(default_factory=list)
     # Hourly fleet-housekeeping.timer control. None (the default) keeps the
     # legacy behaviour where the schedule follows housekeeping_enabled; explicit

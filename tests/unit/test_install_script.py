@@ -12,6 +12,12 @@ The bug under test: ``install.sh`` executes as a whole file, so a ``--update``
 that pulls a changed ``install.sh`` used to keep running the *old* function
 bodies, ignoring the new logic until a second invocation. The fix re-execs the
 freshly pulled installer with the original arguments, guarded against loops.
+
+The same fixture also pins the installed hourly housekeeping schedule: the
+timer must not fire at the top of the hour where the 00/6 scan and the 04:00
+update run, must not catch up at an arbitrary minute after downtime, and its
+installed delay, hard service cap and explicit stop timeout must bound every
+run inside that hour.
 """
 
 from __future__ import annotations
@@ -180,6 +186,39 @@ def _exec_start(unit_text: str) -> Optional[str]:
     return None
 
 
+def _unit_entries(unit_text: str, section: str) -> Dict[str, list[str]]:
+    """Return one unit section's directives as key -> values, in file order."""
+    entries: Dict[str, list[str]] = {}
+    current: Optional[str] = None
+    for raw in unit_text.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            continue
+        if current != section or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        entries.setdefault(key.strip(), []).append(value.strip())
+    return entries
+
+
+def _single(entries: Dict[str, list[str]], key: str) -> str:
+    values = entries.get(key, [])
+    assert len(values) == 1, f"expected exactly one {key}=, saw {values}"
+    return values[0]
+
+
+def _hourly_trigger_second(spec: str) -> int:
+    """Return the second-of-hour at which the installed hourly spec fires."""
+    calendar, _, clock = spec.partition(" ")
+    assert calendar == "*-*-*", f"unexpected date part in {spec!r}"
+    hour, minute, second = clock.split(":")
+    assert hour == "*", f"spec must recur every hour, saw {spec!r}"
+    return int(minute) * 60 + int(second)
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -304,3 +343,54 @@ def test_failed_pull_preserves_installed_configuration(tmp_path: Path) -> None:
 
     assert proc.returncode != 0
     assert _unit(fx, "fleet-housekeeping.service") == unit_before
+
+
+def test_installed_housekeeping_schedule_clears_top_of_hour_work(tmp_path: Path) -> None:
+    """The installed hourly run must release the fleet lock inside its hour.
+
+    The 00/6 scan and the 04:00 update fire at :00 and share the fleet lock, so
+    the installed housekeeping timer must start after the top of the hour and
+    must not catch up at an arbitrary minute after downtime. Its installed
+    randomized delay, hard service cap and explicit stop timeout must also bound
+    the run to the same hour in the worst case. Assertions read the units the
+    real installer wrote from fixture settings, not installer source text.
+    """
+    fx = _make_fixture(tmp_path)
+    work = fx["work"]
+    _commit_install(fx, INSTALL_SH.read_text(encoding="utf-8"))
+    _git(work, "push", "-q", "origin", "main")
+    vars_before = (work / "vars.yml").read_bytes()
+
+    proc = _run_update(fx)
+    assert proc.returncode == 0, proc.stderr
+
+    timer = _unit_entries(_unit(fx, "fleet-housekeeping.timer"), "Timer")
+    first_fire = _hourly_trigger_second(_single(timer, "OnCalendar"))
+    delay = int(_single(timer, "RandomizedDelaySec"))
+    assert first_fire >= 15 * 60, "must start after the top-of-hour scan/update window"
+    # No catch-up: a boot-time or resumed run could otherwise start at an
+    # arbitrary minute and run across the 04:00 update.
+    assert _single(timer, "Persistent") == "false"
+    assert delay == 300
+
+    service = _unit_entries(_unit(fx, "fleet-housekeeping.service"), "Service")
+    hard_timeout = int(_single(service, "TimeoutStartSec"))
+    assert hard_timeout == 1800
+    # The teardown bound is explicit in the installed unit, not a machine default.
+    stop_timeout = int(_single(service, "TimeoutStopSec"))
+    assert stop_timeout == 90
+    # Worst case: latest randomized start, full hard cap, then the installed
+    # stop timeout. It must still be gone before the next hour's top-of-hour work.
+    latest_release = first_fire + delay + hard_timeout + stop_timeout
+    assert latest_release < 3600, (
+        f"a run could hold the fleet lock past the next hour: {latest_release}s"
+    )
+
+    # The retimed unit still carries exactly the config-derived scope, and the
+    # operator's settings survive the update byte-for-byte.
+    installed = _exec_start(_unit(fx, "fleet-housekeeping.service"))
+    assert installed is not None
+    argv = shlex.split(installed.partition("=")[2])
+    assert "--housekeeping-only" in argv
+    assert set(argv[argv.index("--limit") + 1].split(",")) == set(SCOPED_LIMIT.split(","))
+    assert (work / "vars.yml").read_bytes() == vars_before

@@ -428,6 +428,7 @@ def run_lxc_phase(
     alloy_config: Any = _ALLOY_CONFIG_UNSET,
     catalogue: Any = _LOG_CATALOGUE_UNSET,
     housekeeping_only: bool = False,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> FleetState:
     """Run Phase 1 (LXC container updates) via the Python driver.
 
@@ -435,7 +436,9 @@ def run_lxc_phase(
     maintenance policy (logging preparation, acknowledged archival, gated
     retention/cache cleanup) instead of an update: one worker, no canary waves,
     no snapshot/package/reboot work, and stopped/template guests are skipped
-    without being started.
+    without being started. Its wall-clock budget starts before discovery and
+    is shared across guests at dispatch time; a guest whose slice is spent is
+    reported as ``Backfill pending`` (non-failure) so history/notify still run.
 
     For each Proxmox node: discovers tagged LXCs, then updates them
     concurrently (max_workers=lxc_forks, default 20), mirroring Ansible's
@@ -510,6 +513,16 @@ def run_lxc_phase(
     )
 
     limit_has_ids = limit is not None and any(token_is_id(token) for token in limit)
+
+    # The maintenance budget starts before discovery (which itself performs
+    # SSH reads) and is allocated per guest below from the remaining wall
+    # clock. A configured ceiling cannot exceed the scheduled service's hard
+    # timeout, so the timer can still write history/notify and exit cleanly.
+    housekeeping_deadline: Optional[float] = None
+    if housekeeping_only:
+        housekeeping_deadline = (
+            monotonic() + settings.housekeeping_run_budget_seconds
+        )
 
     # Discovery pass: resolve every node's managed container ids up-front so
     # the canary wave can span nodes. A discovery failure on one node is
@@ -649,7 +662,33 @@ def run_lxc_phase(
                     host=name, task="discover_lxcs",
                     error=f"node unreachable and {reason}"))
 
-    def _run_node_ids(node_name: str, api_host: str, cluster: str, ids: List[str]) -> bool:
+    # Housekeeping serialises all guests, so each guest's slice can be computed
+    # at dispatch time from the clock still left and the guests not yet
+    # started. The mutable counter spans nodes: a heavy PBS guest that uses its
+    # whole slice cannot starve a later NPM target on another node.
+    allocate_housekeeping_deadline: Optional[Callable[[], float]] = None
+    if housekeeping_only:
+        total_deadline = (
+            housekeeping_deadline
+            if housekeeping_deadline is not None
+            else monotonic()
+        )
+        remaining_guests = [sum(len(ids) for _, _, _, ids in discovered)]
+
+        def _next_housekeeping_deadline() -> float:
+            now = monotonic()
+            share = max(0.0, total_deadline - now) / max(remaining_guests[0], 1)
+            remaining_guests[0] -= 1
+            return now + share
+
+        allocate_housekeeping_deadline = _next_housekeeping_deadline
+
+    def _run_node_ids(
+        node_name: str,
+        api_host: str,
+        cluster: str,
+        ids: List[str],
+    ) -> bool:
         """Run one node's containers concurrently; returns True if any failed."""
         wave_failed = False
 
@@ -666,6 +705,12 @@ def run_lxc_phase(
                     node_name, lxc_id, ex, settings,
                     dry_run=dry_run, cluster=cluster, alloy_config=alloy_config,
                     catalogue=catalogue, log_override=override,
+                    deadline=(
+                        allocate_housekeeping_deadline()
+                        if allocate_housekeeping_deadline is not None
+                        else None
+                    ),
+                    monotonic=monotonic,
                 )
             guest_alloy_config = alloy_config
             if (
@@ -735,8 +780,12 @@ def run_lxc_phase(
     rest_pairs = [(c, i) for c, i in all_pairs if not matches_any(settings.canary_hosts, c, i)]
 
     if housekeeping_only:
-        # No canary staging/soak: maintenance is idempotent and serialised by the
-        # per-node one-worker pool.
+        # No canary staging/soak: maintenance is idempotent and serialised by
+        # the per-node one-worker pool. Each guest's deadline (computed in
+        # _run_one) is an equal share of the clock still left divided by every
+        # guest not yet started, across all nodes. Expired guests are still
+        # dispatched: the flow reports them as deferred pending without
+        # introspection, keeping history complete.
         for node_name, api_host, cluster, ids in discovered:
             if ids:
                 _run_node_ids(node_name, api_host, cluster, ids)
@@ -1347,6 +1396,7 @@ def run_fleet(
     phases: Optional[Set[str]] = None,
     alloy_only: bool = False,
     housekeeping_only: bool = False,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> int:
     """End-to-end fleet update — the Python orchestrator (the sole entrypoint).
 
@@ -1365,6 +1415,8 @@ def run_fleet(
     every selected phase to the named hosts / LXC or VM ids — hosts outside it
     are silently omitted, like maintenance-window skips. The manager
     self-update obeys the limit too (token ``manager``/``localhost``).
+    *monotonic* is the injectable clock for deterministic maintenance-budget
+    tests; production callers keep the default :func:`time.monotonic`.
 
     Returns a process exit code: 1 if any phase recorded a failure, else 0.
     Raises SystemExit(1) on a pre-flight proxy failure, a custom dependency-order
@@ -1445,7 +1497,8 @@ def run_fleet(
         _merge_state(state, run_lxc_phase(
             settings=settings, inventory_path=inventory_path, check=check,
             state_output_path=None, limit=limit, catalogue=catalogue,
-            alloy_config=desired_alloy, housekeeping_only=True))
+            alloy_config=desired_alloy, housekeeping_only=True,
+            monotonic=monotonic))
         run_notify_phase(settings=settings, state=state, check=check, housekeeping_only=True)
         return 1 if state.failed else 0
 

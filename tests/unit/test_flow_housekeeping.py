@@ -12,7 +12,7 @@ forwarded command string.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 import pytest
 
@@ -104,10 +104,16 @@ def guest(tmp_path: Path, monkeypatch) -> FlowGuest:
     return FlowGuest(root, spool)
 
 
-def _run(guest: FlowGuest, settings: GlobalSettings, base=None, *, dry_run: bool = False):
+def _run(guest: FlowGuest, settings: GlobalSettings, base=None, *, dry_run: bool = False,
+         deadline: Optional[float] = None, monotonic: Optional[Any] = None):
+    kwargs: Dict[str, Any] = {}
+    if deadline is not None:
+        kwargs["deadline"] = deadline
+    if monotonic is not None:
+        kwargs["monotonic"] = monotonic
     return flow.run_lxc_housekeeping(
         NODE, LXC, guest, settings, dry_run=dry_run, alloy_config=base,
-        catalogue=CATALOGUE, log_override=guest.log_override,
+        catalogue=CATALOGUE, log_override=guest.log_override, **kwargs,
     )
 
 
@@ -268,3 +274,73 @@ def test_unsupported_identity_housekeeping_enforces_base_journal_config(history,
     assert guest.alloy_config_sha == base.sha256
     assert any("unsupported" in w.warning for w in out.warnings)
     assert all(not w.notifying for w in out.warnings)
+
+
+# --------------------------------------------------------------------------- #
+# Time-budget deferral — no introspection once the slice has expired
+# --------------------------------------------------------------------------- #
+
+
+class _FakeClock:
+    def __init__(self, now: float = 0.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def test_expired_deadline_reports_pending_without_introspecting(history, guest):
+    clock = _FakeClock(10.0)
+    settings = _settings(history)
+
+    out = _run(guest, settings, _base("http://127.0.0.1:9"),
+               deadline=10.0, monotonic=clock)
+
+    assert guest.introspect_calls == 0
+    assert guest.probe_calls == 0
+    assert guest.applied == []
+    assert out.failed is False
+    assert out.changed is False
+    assert out.housekeeping_attempted is False
+    assert out.record is not None
+    assert out.record.name == LXC
+    assert out.record.housekeeping is not None
+    assert out.record.housekeeping.status == "Backfill pending"
+    assert len(out.warnings) == 1
+    assert out.warnings[0].notifying is False
+    assert "deferred" in out.warnings[0].warning
+    assert not (history / "housekeeping.sqlite3").exists()
+
+
+def test_deadline_expiry_inside_the_policy_returns_a_pending_flow_outcome(history, guest, tmp_path):
+    clock = _FakeClock(0.0)
+    original_probe = guest.housekeeping_probe
+
+    def probe(lxc_id, *, logging_request=None):
+        result = original_probe(lxc_id, logging_request=logging_request)
+        clock.advance(2.0)
+        return result
+
+    guest.housekeeping_probe = probe
+    settings = _settings(history)
+    yarn = _cache_dir(tmp_path, "yarn")
+    guest.cache_specs["yarn"] = CacheSpec("/usr/local/share/.cache/yarn/v6", yarn, "1.22.19")
+    before = _measure(yarn)
+
+    out = _run(guest, settings, _base("http://127.0.0.1:9"),
+               deadline=1.0, monotonic=clock)
+
+    assert guest.introspect_calls == 1
+    assert guest.probe_calls == 1
+    assert _measure(yarn) == before  # expired before any cache mutation
+    assert out.failed is False
+    assert out.changed is False
+    assert out.record is not None
+    assert out.record.housekeeping is not None
+    assert out.record.housekeeping.status == "Backfill pending"
+    assert any("deferred" in w.warning for w in out.warnings)
+    assert all(not w.notifying for w in out.warnings)
+    assert not (history / "housekeeping.sqlite3").exists()

@@ -336,7 +336,7 @@ def setup(store, guest, name="/data/logs/proxy_access.log.1", *, acknowledge=Tru
 def run(
     guest, store, loki, covered=(), *,
     archive_profiles: frozenset[str] = LEGACY_ARCHIVE_PROFILES,
-    dry_run=False, retention_hours=48,
+    dry_run=False, retention_hours=48, deadline=None, monotonic=None,
 ):
     settings = GlobalSettings(
         housekeeping_enabled=True,
@@ -355,10 +355,12 @@ def run(
     if not guest.path("/etc/alloy/config.alloy").exists() and not dry_run:
         guest.put("/etc/alloy/config.alloy", effective.content)
     probe = housekeeping.probe_housekeeping(guest, KEY.lxc_id)
+    budget = {} if monotonic is None else {"monotonic": monotonic}
     return retention.apply_guest_retention(
         guest, settings, store, KEY, probe, effective,
         archive_profiles=archive_profiles,
         covered_files=list(covered), dry_run=dry_run, sleep=lambda _: None, clock_ns=lambda: NOW,
+        deadline=deadline, **budget,
     )
 
 
@@ -746,6 +748,88 @@ def test_crash_resume_boundary_keeps_gates_and_completes_remaining_batches(guest
     assert not store.open_prune_intents(KEY)
     assert all(not guest.path(item["path"]).exists() for item in covered)
     assert all(not warnings_for(second, item["path"]) for item in covered)
+
+
+class FakeMonotonic:
+    """Absolute seconds advanced only by explicit observed progress."""
+
+    def __init__(self) -> None:
+        self.value = 0.0
+
+    def __call__(self) -> float:
+        return self.value
+
+    def advance(self, seconds: float) -> None:
+        self.value += seconds
+
+
+def test_time_budget_stops_after_one_prune_batch_and_next_run_finishes(guest, store):
+    """Expiry is a deferral: one batch is fully resolved, later files untouched."""
+    covered = [setup(store, guest, f"/data/logs/proxy{index}_access.log.1") for index in range(300)]
+    clock = FakeMonotonic()
+
+    def spend_after_batch(current):
+        clock.advance(10.0)
+
+    guest.after_prune = spend_after_batch
+    with Loki(guest) as loki:
+        first = run(guest, store, loki, covered, deadline=5.0, monotonic=clock)
+        assert first.deferred
+        assert not first.failed
+        assert first.files_pruned == 128
+        resolved = [intent for intent in store.prune_intents(KEY) if intent.state == "done"]
+        assert len(resolved) == 128
+        assert first.bytes_reclaimed == sum(intent.reclaimed_bytes or 0 for intent in resolved)
+        assert len(guest.pruned) == 1
+        assert set(guest.pruned[0]) == {item["path"] for item in covered[:128]}
+        # The sent batch is fully resolved and no intent was created for the
+        # batch that never started, so nothing is left abandoned in-flight.
+        assert not store.open_prune_intents(KEY)
+        for item in covered[:128]:
+            assert not guest.path(item["path"]).exists()
+        for item in covered[128:]:
+            assert guest.path(item["path"]).read_text() == "old retained content\n"
+        assert any("deferred" in warning for warning in first.warnings)
+
+        # The next ordinary pass starts from the retained filesystem state.
+        second = run(guest, store, loki, covered)
+    assert not second.deferred
+    assert not second.failed
+    assert second.files_pruned == 172
+    assert not store.open_prune_intents(KEY)
+    assert all(not guest.path(item["path"]).exists() for item in covered)
+    assert all(not warnings_for(second, item["path"]) for item in covered)
+
+
+def test_time_budget_after_vacuum_keeps_measured_reclamation(
+    guest, store, monkeypatch,
+):
+    """Expiry right after a sent vacuum still measures its reclamation."""
+    guest.journal_bytes = 8 * 1024 * 1024
+    guest.vacuum_bytes = 3 * 1024 * 1024
+    covered = [setup(store, guest)]
+    clock = FakeMonotonic()
+    actual_apply = guest.housekeeping_apply
+
+    def apply_and_spend(lxc_id, *, command):
+        result = actual_apply(lxc_id, command=command)
+        if "vacuum" in command:
+            # The send consumed the slice: the measurement that follows must
+            # still run before the run is allowed to defer.
+            clock.advance(10.0)
+        return result
+
+    monkeypatch.setattr(guest, "housekeeping_apply", apply_and_spend)
+    with Loki(guest) as loki:
+        result = run(guest, store, loki, covered, deadline=5.0, monotonic=clock)
+    assert result.deferred
+    assert not result.failed
+    assert result.changed
+    assert result.bytes_reclaimed == 5 * 1024 * 1024
+    # The measured run stopped before any recovery/prune batch or intent.
+    assert guest.pruned == []
+    assert not store.open_prune_intents(KEY)
+    assert guest.path(covered[0]["path"]).exists()
 
 
 @pytest.mark.parametrize("prior_rotation", [False, True])

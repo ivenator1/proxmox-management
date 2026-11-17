@@ -3922,6 +3922,132 @@ def test_scheduled_housekeeping_135_unsuccessful_pass_records_no_clean(
         assert store.last_cache_clean(GuestKey("default", "pve-01", "135"), "pnpm") is None
 
 
+class _FakeClock:
+    """Deterministic monotonic source the maintenance transport can advance."""
+
+    def __init__(self, now: float = 0.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _burn_probe_time(harness: "_HousekeepingHarness", node: str, lxc_id: str,
+                     clock: _FakeClock, seconds: float) -> None:
+    """Give one guest's real probe a deterministic, expensive duration."""
+    guest = harness.guest(node, lxc_id)
+    original = guest.housekeeping_probe
+
+    def probe(lxc_id: str, *, logging_request=None):
+        result = original(lxc_id, logging_request=logging_request)
+        clock.advance(seconds)
+        return result
+
+    guest.housekeeping_probe = probe
+
+
+def test_housekeeping_budget_shares_time_across_nodes_after_a_heavy_guest(
+    tmp_path, monkeypatch
+):
+    """A PBS backlog that consumes its slice must not starve a later NPM node:
+    the next guest's deadline is recomputed from the time still left and the
+    guests not yet visited, so real cache reclamation still happens there."""
+    inv = tmp_path / "hosts.ini"
+    inv.write_text(
+        "[proxmox_nodes]\n"
+        "alpha-01 ansible_host=10.0.0.1 cluster=alpha\n"
+        "beta-01 ansible_host=10.1.0.1 cluster=beta\n",
+        encoding="utf-8",
+    )
+    harness = _HousekeepingHarness(tmp_path)
+    harness.add_node("alpha-01", ["101"])
+    harness.add_node("beta-01", ["120"])
+    heavy_yarn = harness.add_guest("alpha-01", "101", "proxmox-backup-server")
+    target_yarn = harness.add_guest("beta-01", "120", "nginxproxymanager")
+    clock = _FakeClock()
+    _burn_probe_time(harness, "alpha-01", "101", clock, 70.0)
+    monkeypatch.setattr("proxmox_fleet.driver.RunnerExecutor", harness.factory)
+
+    with LokiStub() as stub:
+        settings = GlobalSettings(
+            fleet_history_dir=str(tmp_path / "history"),
+            housekeeping_run_budget_seconds=120,
+            housekeeping_loki_url=stub.url,
+        )
+        state = driver_mod.run_lxc_phase(
+            settings=settings, inventory_path=str(inv), state_output_path=None,
+            housekeeping_only=True, alloy_config=_base(stub.url),
+            monotonic=clock,
+        )
+
+    by_id = {rec.id: rec for rec in state.lxc}
+    assert by_id["101"].housekeeping is not None
+    assert by_id["101"].housekeeping.status == "Backfill pending"
+    assert by_id["101"].housekeeping.bytes_reclaimed == 0
+    assert by_id["120"].housekeeping is not None
+    assert by_id["120"].housekeeping.status == "Cleaned"
+    assert by_id["120"].housekeeping.bytes_reclaimed > 0
+    # The heavy guest was stopped before its cache; the later node still ran.
+    assert _measure(heavy_yarn) > 0
+    assert _measure(target_yarn) == 0
+    assert state.failed is False
+    assert state.housekeeping_attempted is True
+
+
+def test_run_fleet_housekeeping_budget_deferral_still_writes_history(
+    tmp_path, monkeypatch
+):
+    """Expiry is a non-failure: the phase finishes, history is written and the
+    deferred guest is recorded as pending rather than as a failed/successful
+    update."""
+    inv = tmp_path / "hosts.ini"
+    inv.write_text(
+        "[proxmox_nodes]\n"
+        "alpha-01 ansible_host=10.0.0.1 cluster=alpha\n"
+        "beta-01 ansible_host=10.1.0.1 cluster=beta\n",
+        encoding="utf-8",
+    )
+    harness = _HousekeepingHarness(tmp_path)
+    harness.add_node("alpha-01", ["101"])
+    harness.add_node("beta-01", ["120"])
+    heavy_yarn = harness.add_guest("alpha-01", "101", "proxmox-backup-server")
+    target_yarn = harness.add_guest("beta-01", "120", "nginxproxymanager")
+    clock = _FakeClock()
+    _burn_probe_time(harness, "alpha-01", "101", clock, 70.0)
+    monkeypatch.setattr("proxmox_fleet.driver.RunnerExecutor", harness.factory)
+
+    with LokiStub() as stub:
+        base_path = tmp_path / "guest.alloy"
+        base_path.write_text(_base(stub.url).content, encoding="utf-8")
+        settings = GlobalSettings(
+            fleet_history_dir=str(tmp_path / "history"),
+            alloy_config_path=str(base_path),
+            housekeeping_run_budget_seconds=120,
+            housekeeping_loki_url=stub.url,
+        )
+        rc = run_fleet(
+            settings=settings, inventory_path=str(inv), housekeeping_only=True,
+            monotonic=clock,
+        )
+
+    # Deferral is not a fleet failure, and both maintenance records survive.
+    assert rc == 0
+    assert _measure(heavy_yarn) > 0
+    assert _measure(target_yarn) == 0
+    latest = json.loads(
+        (tmp_path / "history" / "housekeeping" / "latest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    by_id = {rec["id"]: rec for rec in latest["lxc"]}
+    assert by_id["101"]["housekeeping"]["status"] == "Backfill pending"
+    assert by_id["120"]["housekeeping"]["status"] == "Cleaned"
+    assert latest["vm"] == [] and latest["node"] == [] and latest["custom"] == []
+
+
 def test_run_lxc_phase_housekeeping_only_rejects_alloy_only_combination(tmp_path):
     with pytest.raises(SystemExit, match="cannot be combined"):
         driver_mod.run_lxc_phase(

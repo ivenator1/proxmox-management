@@ -33,7 +33,7 @@ import threading
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pytest
 
@@ -983,7 +983,14 @@ def _run(
     node: str = NODE,
     lxc_id: str = LXC,
     dry_run: bool = False,
+    deadline: Optional[float] = None,
+    monotonic: Optional[Callable[[], float]] = None,
 ):
+    kwargs: Dict[str, Any] = {}
+    if deadline is not None:
+        kwargs["deadline"] = deadline
+    if monotonic is not None:
+        kwargs["monotonic"] = monotonic
     return housekeeping.run_housekeeping(
         guest,
         settings,
@@ -996,6 +1003,7 @@ def _run(
         script_id=_script_identity(guest),
         log_override=guest.log_override,
         dry_run=dry_run,
+        **kwargs,
     )
 
 
@@ -2070,3 +2078,181 @@ def test_recognized_but_ineligible_legacy_profile_pauses_importer(
     assert result.failed is False
     assert any("archive work paused" in warning for warning in result.warnings)
     assert result.effective_alloy is base
+
+
+# --------------------------------------------------------------------------- #
+# Run-budget deferral: no invented success, no deletion without a later pass
+# --------------------------------------------------------------------------- #
+
+
+class _FakeClock:
+    """Deterministic monotonic source advanced only by the test transport."""
+
+    def __init__(self, now: float = 0.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _advance_after(guest: Guest, method: str, clock: _FakeClock, seconds: float) -> None:
+    """Make one real guest transport call consume deterministic wall time."""
+    original = getattr(guest, method)
+
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        result = original(*args, **kwargs)
+        clock.advance(seconds)
+        return result
+
+    setattr(guest, method, wrapper)
+
+
+def test_expired_budget_defers_before_probe_and_deletes_nothing(
+    history: Path, guest: Guest, tmp_path: Path
+):
+    source = Path(guest.guest_root) / NPM_ARCHIVE.lstrip("/")
+    source.write_bytes(b"old npm access line\n")
+    guest.profiles = ["npm"]
+    guest.community_script_id = "nginxproxymanager"
+    guest.files = [_wire(Path(guest.guest_root), NPM_ARCHIVE)]
+    yarn = _cache_dir(tmp_path, "yarn")
+    guest.cache_specs["yarn"] = CacheSpec("/usr/local/share/.cache/yarn/v6", yarn, "1.22.19")
+    before_yarn = _measure(yarn)
+    assert before_yarn > 0
+
+    clock = _FakeClock(500.0)
+    settings = _settings(history)
+    result = _run(guest, settings, None, deadline=500.0, monotonic=clock)
+
+    assert result.summary is not None
+    assert result.summary.status == "Backfill pending"
+    assert result.failed is False
+    assert result.changed is False
+    assert result.summary.bytes_reclaimed == 0
+    assert any("deferred" in warning for warning in result.warnings)
+    # An expired slice never reaches the guest or the checkpoint.
+    assert guest.probe_calls == 0
+    assert guest.applied == []
+    assert guest.capture_calls == 0
+    assert guest.snapshot_calls == 0
+    assert guest.prune_calls == []
+    assert _measure(yarn) == before_yarn
+    assert source.exists()
+    assert not (history / "housekeeping.sqlite3").exists()
+
+
+def test_direct_run_budgets_the_configured_seconds_without_a_caller_deadline(
+    history: Path, guest: Guest, tmp_path: Path
+):
+    source = Path(guest.guest_root) / NPM_ARCHIVE.lstrip("/")
+    source.write_bytes(b"old npm access line\n")
+    guest.profiles = ["npm"]
+    guest.community_script_id = "nginxproxymanager"
+    guest.files = [_wire(Path(guest.guest_root), NPM_ARCHIVE)]
+    yarn = _cache_dir(tmp_path, "yarn")
+    guest.cache_specs["yarn"] = CacheSpec("/usr/local/share/.cache/yarn/v6", yarn, "1.22.19")
+    clock = _FakeClock(0.0)
+    _advance_after(guest, "housekeeping_probe", clock, 101.0)
+    with LokiStub() as stub:
+        settings = _settings(
+            history, url=stub.url, housekeeping_run_budget_seconds=100, housekeeping_enabled=True
+        )
+        result = _run(guest, settings, None, monotonic=clock)
+
+    assert result.summary is not None and result.summary.status == "Backfill pending"
+    assert result.failed is False
+    assert guest.probe_calls == 1
+    assert guest.applied == []
+    assert _measure(yarn) > 0
+    assert source.exists()
+    assert not (history / "housekeeping.sqlite3").exists()
+
+
+def test_expiry_after_real_cache_work_keeps_progress_and_skips_import_and_retention(
+    history: Path, guest: Guest, tmp_path: Path
+):
+    source = Path(guest.guest_root) / NPM_ARCHIVE.lstrip("/")
+    source.write_bytes(b"old npm access line\n")
+    guest.profiles = ["npm"]
+    guest.community_script_id = "nginxproxymanager"
+    guest.files = [_wire(Path(guest.guest_root), NPM_ARCHIVE)]
+    yarn = _cache_dir(tmp_path, "yarn")
+    before = _measure(yarn)
+    assert before > 0
+    guest.cache_specs["yarn"] = CacheSpec("/usr/local/share/.cache/yarn/v6", yarn, "1.22.19")
+
+    clock = _FakeClock(0.0)
+    _advance_after(guest, "housekeeping_apply", clock, 130.0)
+    with LokiStub() as stub:
+        base = _base(stub.url)
+        settings = _settings(history, url=stub.url, housekeeping_enabled=True)
+        result = _run(guest, settings, base, deadline=120.0, monotonic=clock)
+
+    # The cache reclaim really happened and is measured; nothing later ran.
+    assert _measure(yarn) == 0
+    assert result.changed is True
+    assert result.failed is False
+    assert result.summary is not None
+    assert result.summary.status == "Backfill pending"
+    assert result.summary.bytes_reclaimed == before
+    assert result.summary.bytes_archived == 0
+    assert result.summary.files_pruned == 0
+    assert guest.capture_calls == 0
+    assert guest.snapshot_calls == 0
+    assert guest.prune_calls == []
+    assert stub.pushes == []
+    # Durable source bytes are retained for the next acknowledged pass.
+    assert source.read_bytes() == b"old npm access line\n"
+
+
+def test_expiry_preserves_an_actual_prior_error_as_blocked(
+    history: Path, guest: Guest, tmp_path: Path
+):
+    source = Path(guest.guest_root) / NPM_ARCHIVE.lstrip("/")
+    source.write_bytes(b"old npm access line\n")
+    guest.profiles = ["npm"]
+    guest.community_script_id = "nginxproxymanager"
+    guest.files = [_wire(Path(guest.guest_root), NPM_ARCHIVE)]
+    yarn = _cache_dir(tmp_path, "yarn")
+    guest.cache_specs["yarn"] = CacheSpec(
+        "/usr/local/share/.cache/yarn/v6", yarn, "1.22.19", rc=1
+    )
+    before = _measure(yarn)
+    clock = _FakeClock(0.0)
+    _advance_after(guest, "housekeeping_apply", clock, 130.0)
+    with LokiStub() as stub:
+        base = _base(stub.url)
+        settings = _settings(history, url=stub.url, housekeeping_enabled=True)
+        result = _run(guest, settings, base, deadline=120.0, monotonic=clock)
+
+    assert result.failed is True
+    assert result.summary is not None
+    assert result.summary.status == "Blocked"
+    assert any("deferred" in warning for warning in result.warnings)
+    assert _measure(yarn) == before
+    assert source.exists()
+
+
+def test_deferred_retention_is_reported_as_pending_not_success(
+    history: Path, guest: Guest, monkeypatch
+):
+    """Retention's own deadline deferral must surface as pending coverage."""
+    from proxmox_fleet.housekeeping_retention import RetentionResult
+
+    with LokiStub() as stub:
+        base = _base(stub.url)
+        settings = _settings(history, url=stub.url, housekeeping_enabled=True)
+        _compliant(guest, settings, base)
+        monkeypatch.setattr(
+            "proxmox_fleet.housekeeping_retention.apply_guest_retention",
+            lambda *args, **kwargs: RetentionResult(deferred=True),
+        )
+        result = _run(guest, settings, base)
+
+    assert result.failed is False
+    assert result.summary is not None
+    assert result.summary.status == "Backfill pending"
+    assert guest.prune_calls == []

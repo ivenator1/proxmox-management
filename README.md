@@ -652,8 +652,11 @@ with `--history`/`--history-show`.
 ### Automated Schedule
 `install.sh` already schedules the read-only scan every 6 hours (`fleet-scan.timer`).
 The hourly `fleet-housekeeping.timer` → `fleet-housekeeping.service` is separate
-from scans and update schedules (oneshot, 1 h start timeout, low CPU/IO weight,
-`RandomizedDelaySec=300`, `Persistent=true`). The units are written on every
+from scans and update schedules (oneshot, quarter-past each hour plus up to five
+minutes of jitter, 30-minute start timeout, 90-second stop timeout, low CPU/IO
+weight, `Persistent=false` so reboot catch-up cannot run outside that window).
+This leaves the next top-of-hour scan and 04:00 update window free even after
+a timeout. The units are written on every
 install. `housekeeping_timer_enabled` controls activation independently;
 `null` follows the ordinary `housekeeping_enabled` opt-in. Both install and
 `--update` reconcile and verify the observed enabled/active state.
@@ -661,6 +664,22 @@ install. `housekeeping_timer_enabled` controls activation independently;
 abort instead of falling back to an unrestricted run. A timer tick that meets
 a running fleet job refuses and exits; the next tick retries. Cache cadence
 remains daily regardless of the hourly log tick.
+
+`housekeeping_run_budget_seconds` bounds cooperative maintenance work to 1200
+seconds by default (valid range 1–1200). The maintenance-only pass shares its
+remaining time among remaining guests, so a large first-guest backlog cannot
+consume every tick. On expiry, completed HTTP-204 acknowledgements and prune
+outcomes stay checkpointed; unfinished work reports `Backfill pending` and
+resumes later, without granting deletion authority to unacknowledged bytes.
+The work budget leaves headroom under the service hard timeout for reporting
+and an in-flight operation; it is not a preemptive remote-command timeout.
+
+After changing the code, regenerate installed units with `install.sh --update`.
+If an older housekeeping run is monopolizing the fleet lock, stop
+`fleet-housekeeping.timer` and then `fleet-housekeeping.service` before
+deployment. Do not delete or bypass `.fleet-update.lock`; the lock serializes
+updates, scans and guest maintenance intentionally. Stopping a process releases
+its kernel lock while preserving acknowledged archive checkpoints.
 
 When an update changes `install.sh`, the updater re-executes the freshly pulled installer with the original arguments before dependency and unit reconciliation. A failed pull stops the update. Verify the installed service's actual `--limit` and timer state, not just the repository commit.
 

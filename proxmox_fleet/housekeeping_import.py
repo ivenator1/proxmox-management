@@ -78,6 +78,8 @@ PUSH_MAX_ATTEMPTS = 3
 _BACKOFF_BASE = 2.0
 _BACKOFF_MAX = 30.0
 _MAX_RETRY_AFTER = 60.0
+#: Wall-clock ceiling for one push attempt, further capped by the run deadline.
+_PUSH_TIMEOUT = 30.0
 # Keep the complete node-shell command below Linux's per-argument limit.
 _MAX_RELEASE_BLOBS = 128
 
@@ -572,6 +574,7 @@ class _PushOutcome:
     ok: bool
     retryable: bool
     detail: str
+    expired: bool = False
 
 
 def _parse_retry_after(value: Optional[str]) -> Optional[float]:
@@ -589,25 +592,49 @@ def push_batch(
     body: bytes,
     *,
     sleep: Callable[[float], None] = time.sleep,
+    deadline: Optional[float] = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> _PushOutcome:
     """POST one bounded body; retry timeout/429/5xx at most ``PUSH_MAX_ATTEMPTS``.
 
     Other 4xx statuses return immediately.  The exact bytes are never modified
-    and no log content is ever placed into the returned detail.
+    and no log content is ever placed into the returned detail.  ``deadline``
+    is an absolute :func:`time.monotonic` value: an attempt is never started
+    past it, its HTTP timeout and the retry backoff are both capped by the
+    remaining budget, and an exhausted budget returns an ``expired`` outcome
+    rather than a failed push, so the caller defers the exact saved body to the
+    next run instead of treating it as a failure.  A retryable failure (including
+    a deadline-capped timeout) is deferred only when the budget is spent; a
+    non-retryable 4xx remains a failure, and a 204 always commits its body.
     """
+
+    def remaining() -> Optional[float]:
+        return None if deadline is None else deadline - monotonic()
+
+    def deferred() -> _PushOutcome:
+        return _PushOutcome(0, False, False, "loki push deferred: run deadline reached", True)
+
     state: Dict[str, Any] = {"attempts": 0, "retry_after": None}
     last: Dict[str, _PushOutcome] = {}
 
     def attempt() -> _PushOutcome:
+        budget = remaining()
+        if budget is not None and budget <= 0.0:
+            outcome = deferred()
+            last["outcome"] = outcome
+            return outcome
         state["attempts"] += 1
         retry_after: Optional[str] = None
+        # A timed-out attempt can never outlive the run deadline; the small
+        # floor keeps the socket call usable when the budget is nearly spent.
+        timeout = _PUSH_TIMEOUT if budget is None else max(min(_PUSH_TIMEOUT, budget), 0.05)
         try:
             response = _http.request(
                 push_url,
                 method="POST",
                 headers={"Content-Type": "application/json"},
                 data=body,
-                timeout=30.0,
+                timeout=timeout,
             )
             status = int(response.status)
             retry_after = response.headers.get("Retry-After") if response.headers else None
@@ -616,7 +643,15 @@ def push_batch(
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
         except (urllib.error.URLError, OSError) as exc:
             state["retry_after"] = None
-            outcome = _PushOutcome(0, False, True, _bounded(f"loki transport {type(exc).__name__}"))
+            # A deadline-capped attempt that times out has spent the budget: the
+            # failure may be our own truncated timeout, so defer the exact body
+            # instead of reporting a push failure.  A transport failure with
+            # budget left stays retryable.
+            spent = remaining()
+            if spent is not None and spent <= 0.0:
+                outcome = deferred()
+            else:
+                outcome = _PushOutcome(0, False, True, _bounded(f"loki transport {type(exc).__name__}"))
             last["outcome"] = outcome
             return outcome
         state["retry_after"] = retry_after
@@ -632,19 +667,39 @@ def push_batch(
     def sleeper(delay: float) -> None:
         expo = min(_BACKOFF_BASE * (2 ** max(state["attempts"] - 1, 0)), _BACKOFF_MAX)
         retry_after = _parse_retry_after(state["retry_after"])
-        sleep(min(retry_after, _MAX_RETRY_AFTER) if retry_after is not None else expo)
+        wait = min(retry_after, _MAX_RETRY_AFTER) if retry_after is not None else expo
+        budget = remaining()
+        if budget is not None:
+            if budget <= 0.0:
+                return  # The next attempt observes the deadline and defers.
+            wait = min(wait, budget)
+        sleep(wait)
 
     try:
         return retry(
             attempt,
             retries=PUSH_MAX_ATTEMPTS - 1,
             delay=_BACKOFF_BASE,
-            until=lambda outcome: outcome.ok or not outcome.retryable,
+            until=lambda outcome: outcome.ok or not outcome.retryable or outcome.expired,
             exceptions=(),
             sleep=sleeper,
         )
     except RuntimeError:
-        return last.get("outcome", _PushOutcome(0, False, True, "loki retry exhausted"))
+        # No retry remains.  Defer only a retryable final failure (a
+        # deadline-capped timeout included) whose attempt consumed the leftover
+        # budget; a genuine non-retryable 4xx is never masked as pending.
+        last_outcome = last.get("outcome")
+        spent = remaining()
+        if (
+            last_outcome is not None
+            and last_outcome.retryable
+            and spent is not None
+            and spent <= 0.0
+        ):
+            return deferred()
+        if last_outcome is not None:
+            return last_outcome
+        return _PushOutcome(0, False, True, "loki retry exhausted")
 
 
 # --------------------------------------------------------------------------- #
@@ -662,6 +717,8 @@ class _ImportState:
     budget: int
     clock_ns: Callable[[], int]
     sleep: Callable[[float], None]
+    deadline: Optional[float] = None
+    monotonic: Callable[[], float] = time.monotonic
     warnings: List[str] = field(default_factory=list)
     bytes_archived: int = 0
     body_bytes: int = 0
@@ -669,7 +726,9 @@ class _ImportState:
     failed: bool = False
     stopped: bool = False
     covered: List[Dict[str, Any]] = field(default_factory=list)
+    _covered_source_ids: Set[str] = field(default_factory=set)
     _ts: int = 0
+    _deadline_warned: bool = False
 
     def observe_ts(self, timestamp_ns: Optional[int]) -> None:
         if timestamp_ns and timestamp_ns > self._ts:
@@ -679,6 +738,32 @@ class _ImportState:
         self._ts = max(self._ts + 1, int(self.clock_ns()))
         return self._ts
 
+    def expired(self) -> bool:
+        """True once the caller's absolute run deadline has been reached."""
+        return self.deadline is not None and self.monotonic() >= self.deadline
+
+    def defer_for_deadline(self) -> None:
+        """Defer the rest of this run without failing it.
+
+        Durable progress is exactly what earlier HTTP 204s acknowledged: no
+        unacknowledged offset moves, no source is marked complete, and the saved
+        pending body (if any) is left byte-identical for the next run.
+        """
+        self.stopped = True
+        self.pending = True
+        if not self._deadline_warned:
+            self._deadline_warned = True
+            self.warnings.append(
+                "housekeeping import: run deadline reached; remaining work resumes next run"
+            )
+
+    def stop_for_deadline(self) -> bool:
+        """True (and the run is deferred) when the deadline has been reached."""
+        if not self.expired():
+            return False
+        self.defer_for_deadline()
+        return True
+
     def budget_reached(self) -> bool:
         """The per-run cap applies to both decoded bytes and encoded push bodies."""
         return self.bytes_archived >= self.budget or self.body_bytes >= self.budget
@@ -687,9 +772,10 @@ class _ImportState:
         coverage = sources.current_coverage(record, wire)
         if coverage is None:
             return
-        if any(entry.get("source_id") == coverage.source_id for entry in self.covered):
+        if coverage.source_id in self._covered_source_ids:
             return
         self.covered.append(coverage.to_wire())
+        self._covered_source_ids.add(coverage.source_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -991,10 +1077,24 @@ def _match_record(
     return record
 
 
+def _capsule_index(store: CheckpointStore, key: GuestKey) -> Dict[str, List[PruneIntent]]:
+    """One per-canonical-path index of archived-identity capsules.
+
+    Built lazily and at most once per recovery pass, so a guest with many PBS
+    task rows no longer re-reads the whole prune-intent table per row.  Buckets
+    keep the store's deterministic ``(created_ns, intent_id)`` encounter order,
+    which is the selection order used when several capsules qualify.
+    """
+    index: Dict[str, List[PruneIntent]] = {}
+    for intent in store.prune_intents(key):
+        if intent.state not in ("pending", "done", "absent"):
+            continue
+        index.setdefault(intent.path, []).append(intent)
+    return index
+
+
 def _matching_identity_capsule(
-    store: CheckpointStore,
-    key: GuestKey,
-    canonical: str,
+    capsules: Sequence[PruneIntent],
     record: SourceRecord,
     provenance: sources.SourceProvenance,
 ) -> Optional[PruneIntent]:
@@ -1006,11 +1106,10 @@ def _matching_identity_capsule(
     accepted only when it lines up exactly with the row's own preserved,
     acknowledged complete-provenance size and digest. Pending and absent
     capsules prove only the archived identity, never an owned deletion.
-    Nothing here mutates the intent.
+    Nothing here mutates the intent; the first qualifying capsule in encounter
+    order wins so duplicate capsules resolve deterministically.
     """
-    for intent in store.prune_intents(key):
-        if intent.state not in ("pending", "done", "absent") or intent.path != canonical:
-            continue
+    for intent in capsules:
         if (intent.device, intent.inode) != (record.device, record.inode):
             continue
         if intent.digest is None or intent.digest != record.digest:
@@ -1035,6 +1134,7 @@ def _recover_reassigned_sources(store: CheckpointStore, key: GuestKey, state: "_
     intact and the guest stays blocked; the impostor file is always archived
     later under its own identity, never as this row's continuation.
     """
+    capsules: Optional[Dict[str, List[PruneIntent]]] = None
     for record in store.sources(key):
         if record.profile != "pbs" or record.log_kind != "task":
             continue
@@ -1059,7 +1159,9 @@ def _recover_reassigned_sources(store: CheckpointStore, key: GuestKey, state: "_
                 f"({_TASK_REASSIGNED_CODE}); retained unresolved, deletion blocked"
             )
             continue
-        intent = _matching_identity_capsule(store, key, canonical, record, provenance)
+        if capsules is None:
+            capsules = _capsule_index(store, key)
+        intent = _matching_identity_capsule(capsules.get(canonical, ()), record, provenance)
         if intent is None:
             state.failed = True
             state.warnings.append(
@@ -1132,6 +1234,8 @@ def _restore_reassigned_source(
 def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[_FilePlan]:
     store = state.store
     key = state.key
+    if state.stop_for_deadline():
+        return []
     _recover_reassigned_sources(store, key, state)
     intent = store.capture_intent(key)
     records = list(store.sources(key))
@@ -1263,11 +1367,17 @@ def _prepare_live_input(executor: Executor, state: _ImportState, plan: _FilePlan
         return True
     record = state.store.source(state.key, plan.source_id)
     assert record is not None
+    if state.stop_for_deadline():
+        # No provenance is written from a partial proof: the next run re-reads
+        # and verifies the whole current file again.
+        return False
     try:
         prefix = hashlib.sha256()
         position = 0
         with RemoteLogReader(executor, state.lxc_id, _live_read_wire(plan.wire)) as raw:
             while True:
+                if state.stop_for_deadline():
+                    return False
                 chunk = raw.read(65536)
                 if not chunk:
                     break
@@ -1332,11 +1442,16 @@ def _try_lineage_reuse(
     record = state.store.source(state.key, plan.source_id)
     if record is None or sources.is_prefix_complete(record):
         return False
+    if state.stop_for_deadline():
+        return False
     try:
         with RemoteLogReader(executor, state.lxc_id, plan.read_wire, pool=pool) as raw:
             with DecodedLogReader(raw, plan.read_wire["compression"]) as decoded:
-                while decoded.read(1 << 16):
-                    pass
+                while True:
+                    if state.stop_for_deadline():
+                        return False
+                    if not decoded.read(1 << 16):
+                        break
                 decoded_sha = decoded.sha256
                 decoded_bytes = decoded.decoded_bytes
             raw_sha = raw.sha256 or None
@@ -1380,6 +1495,10 @@ def _flush_values(
     is retried.
     """
     last_ts, _last, end_offset, end_line, end_frag = values[-1]
+    if state.stop_for_deadline():
+        # Nothing is persisted or offset; the unacknowledged bytes are re-read
+        # from the durable offset on the next run.
+        return False
     body = _build_body(_labels_json(labels), [value[1] for value in values])
     if len(body) > MAX_BODY_BYTES:
         state.failed = True
@@ -1398,13 +1517,20 @@ def _flush_values(
     state.store.save_pending_batch(
         state.key, batch_id, body, [progress.to_delta()], created_ns=state.clock_ns()
     )
-    outcome = push_batch(state.push_url, body, sleep=state.sleep)
+    outcome = push_batch(
+        state.push_url, body, sleep=state.sleep, deadline=state.deadline, monotonic=state.monotonic
+    )
     if outcome.ok:
         state.store.acknowledge_batch(state.key, batch_id)
         state.bytes_archived += max(end_offset - start_offset, 0)
         state.body_bytes += len(body)
         state.observe_ts(last_ts)
         return True
+    if outcome.expired:
+        # The exact body stays saved, unacknowledged; the next run must resume
+        # it first.  An exhausted run budget is a deferral, never a failure.
+        state.defer_for_deadline()
+        return False
     state.stopped = True
     state.failed = True
     if outcome.retryable:
@@ -1425,10 +1551,19 @@ def _import_source(
 ) -> None:
     if plan.read_wire is None:
         return
-    if plan.lineage_predecessor is not None and _try_lineage_reuse(executor, state, plan, pool=pool):
+    if state.stop_for_deadline():
         return
+    if plan.lineage_predecessor is not None:
+        if _try_lineage_reuse(executor, state, plan, pool=pool):
+            return
+        if state.stopped:
+            # The lineage proof was cut short by the run deadline; the regular
+            # import must not start a second, unscheduled read this run.
+            return
     record = state.store.source(state.key, plan.source_id)
     if record is None:
+        return
+    if state.stop_for_deadline():
         return
     labels = _archive_labels(state.key, state.name, plan.read_wire)
     labels_json = _labels_json(labels)
@@ -1452,7 +1587,15 @@ def _import_source(
                     fragment_index=plan.fragment_index,
                     active_prefix=plan.active_prefix,
                 )
-                for fragment in fragments:
+                while True:
+                    # Checked before every fragment batch so an expired run stops
+                    # reading instead of starting another bounded transfer.
+                    if state.stop_for_deadline():
+                        return
+                    try:
+                        fragment = next(fragments)
+                    except StopIteration:
+                        break
                     timestamp = state.next_ts()
                     encoded = _encode_value(timestamp, encode_entry(fragment.entry))
                     addition = len(encoded) + (1 if values else 0)
@@ -1580,6 +1723,9 @@ def _capture_files(wires: Sequence[Dict[str, Any]], capture_id: str) -> List[Dic
 def _ensure_capture(
     executor: Executor, store: CheckpointStore, key: GuestKey, wires: Sequence[Dict[str, Any]], state: _ImportState
 ) -> bool:
+    if state.stop_for_deadline():
+        # Nothing is frozen or captured; the next run starts from scratch.
+        return False
     intent = store.capture_intent(key)
     if intent is not None and intent.state == "complete":
         return True
@@ -1612,6 +1758,8 @@ def _ensure_capture(
     if not intent.manifest:
         store.finish_capture(key, capture_id, state="complete")
         return True
+    if state.stop_for_deadline():
+        return False
     try:
         result = executor.housekeeping_capture(
             key.lxc_id, files=[dict(entry) for entry in intent.manifest], capture_id=capture_id
@@ -1674,31 +1822,44 @@ def _pending_decoded_bytes(store: CheckpointStore, key: GuestKey, pending: Pendi
     return total
 
 
+def _state_result(state: _ImportState) -> ImportResult:
+    """The run's observable outcome; a deferred run is pending, never failed."""
+    return ImportResult(
+        bytes_archived=state.bytes_archived,
+        pending=state.pending,
+        failed=state.failed,
+        warnings=state.warnings,
+        covered_files=state.covered,
+    )
+
+
 def _flush_existing_pending(state: _ImportState, executor: Executor) -> Optional[ImportResult]:
     pending = state.store.pending_batch(state.key)
     if pending is None:
         return None
     state.observe_ts(max((delta.stream_ts_ns for delta in pending.progress), default=0))
+    if state.stop_for_deadline():
+        # Leave the saved body byte-identical: the next run resumes it first.
+        return _state_result(state)
     if state.clock_ns() - pending.created_ns > STALE_PENDING_NS:
         if not _rebuild_pending(state, executor, pending):
             if not state.failed:
                 state.pending = True
-            return ImportResult(
-                bytes_archived=state.bytes_archived,
-                pending=not state.failed,
-                failed=state.failed,
-                warnings=state.warnings,
-                covered_files=state.covered,
-            )
+            return _state_result(state)
         pending = state.store.pending_batch(state.key)
         if pending is None:
             return None
-    outcome = push_batch(state.push_url, pending.body, sleep=state.sleep)
+    outcome = push_batch(
+        state.push_url, pending.body, sleep=state.sleep, deadline=state.deadline, monotonic=state.monotonic
+    )
     if outcome.ok:
         state.bytes_archived += _pending_decoded_bytes(state.store, state.key, pending)
         state.body_bytes += len(pending.body)
         state.store.acknowledge_batch(state.key, pending.batch_id)
         return None
+    if outcome.expired:
+        state.defer_for_deadline()
+        return _state_result(state)
     if outcome.retryable:
         state.pending = True
         state.warnings.append(f"housekeeping import: loki push pending ({outcome.detail})")
@@ -1711,11 +1872,13 @@ def _flush_existing_pending(state: _ImportState, executor: Executor) -> Optional
         )
     state.failed = True
     state.warnings.append(f"housekeeping import: loki push failed ({outcome.detail})")
-    return ImportResult(bytes_archived=state.bytes_archived, failed=True, warnings=state.warnings)
+    return _state_result(state)
 
 
 def _rebuild_pending(state: _ImportState, executor: Executor, pending: PendingBatch) -> bool:
     """Re-read a >24h batch's exact range and replace it with fresh timestamps."""
+    if state.stop_for_deadline():
+        return False  # The original saved body must survive untouched.
     if len(pending.progress) != 1:
         state.failed = True
         state.warnings.append("housekeeping import: stale multi-source batch cannot be re-timestamped safely")
@@ -1746,7 +1909,13 @@ def _rebuild_pending(state: _ImportState, executor: Executor, pending: PendingBa
                     fragment_index=record.fragment_index or 0,
                     active_prefix=_read_wire_active(read_wire, record),
                 )
-                for fragment in regions:
+                while True:
+                    if state.stop_for_deadline():
+                        return False
+                    try:
+                        fragment = next(regions)
+                    except StopIteration:
+                        break
                     if fragment.next_offset > delta.decoded_offset:
                         state.failed = True
                         state.warnings.append("housekeeping import: stale batch no longer matches its source")
@@ -1770,6 +1939,8 @@ def _rebuild_pending(state: _ImportState, executor: Executor, pending: PendingBa
     if not values or values[-1][2] != delta.decoded_offset:
         state.failed = True
         state.warnings.append("housekeeping import: stale batch range could not be reproduced")
+        return False
+    if state.stop_for_deadline():
         return False
     body = _build_body(_labels_json(labels), [value[1] for value in values])
     progress = ProgressDelta(
@@ -1829,6 +2000,11 @@ def _maybe_release(executor: Executor, state: _ImportState) -> None:
     if not candidates:
         return
     for start in range(0, len(candidates), _MAX_RELEASE_BLOBS):
+        # Optional cleanup: an expired run simply leaves these blobs for the
+        # next tick.  This must not set pending/failed, otherwise a fully
+        # acknowledged suite would look like unfinished backfill.
+        if state.expired():
+            return
         batch = candidates[start:start + _MAX_RELEASE_BLOBS]
         command = build_capture_release_command(intent.capture_id, batch)
         try:
@@ -1896,6 +2072,8 @@ def import_guest_logs(
     dry_run: bool = False,
     sleep: Callable[[float], None] = time.sleep,
     clock_ns: Callable[[], int] = time.time_ns,
+    deadline: Optional[float] = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> ImportResult:
     """Import every retained file's acknowledged content for one guest.
 
@@ -1905,6 +2083,14 @@ def import_guest_logs(
     active, a current NPM/PBS live log name, nor control/task-index state.
     Newly discovered live/current tails are left to the live Alloy reader until
     rotation or closure turns them into closed archive inputs.
+
+    ``deadline`` is an absolute :func:`time.monotonic` instant (read through the
+    injected ``monotonic`` callable).  Capture, planning, snapshot reads,
+    fragment batches, long prefix/lineage/stale-pending proofs, pushes and spool
+    release batches all stop once it is reached.  Expiry is a deferral, never a
+    failure: the run returns ``pending=True, failed=False``, durable offsets
+    advance only for bodies Loki acknowledged with HTTP 204, no source is marked
+    complete, and any saved pending body is resumed byte-identically next run.
     """
     warnings: List[str] = []
     wires = _normalize_files(files, warnings)
@@ -1928,26 +2114,28 @@ def import_guest_logs(
         budget=budget,
         clock_ns=clock_ns,
         sleep=sleep,
+        deadline=deadline,
+        monotonic=monotonic,
         warnings=warnings,
     )
+    if state.stop_for_deadline():
+        return _state_result(state)
     record: Optional[SourceRecord]
     for record in store.sources(key):
         state.observe_ts(record.stream_ts_ns)
 
     if not _ensure_capture(executor, store, key, wires, state):
-        return ImportResult(
-            bytes_archived=state.bytes_archived,
-            pending=False,
-            failed=True,
-            warnings=warnings,
-            covered_files=state.covered,
-        )
+        return _state_result(state)
 
     existing_pending = _flush_existing_pending(state, executor)
     if existing_pending is not None:
         return existing_pending
 
+    if state.stop_for_deadline():
+        return _state_result(state)
     plans = _plan_sources(state, wires)
+    if state.stop_for_deadline():
+        return _state_result(state)
     pool_wires = [
         plan.read_wire for plan in plans
         if plan.read_wire is not None and _pool_eligible(plan.read_wire)
@@ -1976,10 +2164,4 @@ def import_guest_logs(
 
     _maybe_release(executor, state)
 
-    return ImportResult(
-        bytes_archived=state.bytes_archived,
-        pending=state.pending,
-        failed=state.failed,
-        warnings=warnings,
-        covered_files=state.covered,
-    )
+    return _state_result(state)

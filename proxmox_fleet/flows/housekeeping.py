@@ -8,7 +8,8 @@ No package work, snapshot, reboot or stopped-container start happens here.
 
 from __future__ import annotations
 
-from typing import Optional
+import time
+from typing import Callable, Optional
 
 from proxmox_fleet.alloy import DesiredAlloyConfig
 from proxmox_fleet.cluster import DEFAULT_CLUSTER
@@ -19,9 +20,36 @@ from proxmox_fleet.log_plugins import LogCatalogue, community_script_identity
 from proxmox_fleet.lxc_parse import parse_pct_config, parse_pct_status
 from proxmox_fleet.models.log_plugins import GuestLogOverride
 from proxmox_fleet.models.settings import GlobalSettings
-from proxmox_fleet.models.state import LxcRecord, WarningEntry
+from proxmox_fleet.models.state import HousekeepingSummary, LxcRecord, WarningEntry
 
 
+def _deferred_outcome(node: str, lxc_id: str) -> LxcFlowOutcome:
+    """Report an unvisited guest without claiming maintenance happened."""
+    return LxcFlowOutcome(
+        record=LxcRecord(
+            node=node,
+            name=lxc_id,
+            id=lxc_id,
+            app="",
+            os="",
+            snap=False,
+            housekeeping=HousekeepingSummary(status="Backfill pending"),
+        ),
+        warnings=[
+            WarningEntry(
+                host=f"{node}/{lxc_id}",
+                task="Housekeeping",
+                warning=(
+                    "housekeeping deferred: run time budget exhausted before "
+                    "this guest was inspected"
+                ),
+                notifying=False,
+            )
+        ],
+        # No policy ran: do not let a budget-only outcome reset the
+        # consecutive-failure alert counter as if maintenance had succeeded.
+        housekeeping_attempted=False,
+    )
 
 
 def run_lxc_housekeeping(
@@ -35,6 +63,8 @@ def run_lxc_housekeeping(
     alloy_config: Optional[DesiredAlloyConfig] = None,
     catalogue: LogCatalogue,
     log_override: Optional[GuestLogOverride] = None,
+    deadline: Optional[float] = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> LxcFlowOutcome:
     """Run maintenance only for one container.
 
@@ -47,6 +77,12 @@ def run_lxc_housekeeping(
     reuses :class:`LxcFlowOutcome` so the driver folds it exactly like an update
     record without introducing a second result shape.
 
+    ``deadline``/``monotonic`` carry the driver's per-guest slice of the phase
+    time budget. Once that moment has passed the guest is not introspected at
+    all: it is reported as ``Backfill pending`` with a non-notifying warning,
+    never as a silent success or a failure. Expiry inside the policy follows
+    the same pending/deferred contract.
+
     ``catalogue`` is required and must be a fully validated catalogue: the
     driver loads it once per run, and refusing to start without one keeps a
     mistyped/missing caller from running the cache/archive/retention policy
@@ -57,6 +93,9 @@ def run_lxc_housekeeping(
     Introspection failures propagate (fail-loud, mirroring ``run_lxc_update``)
     so a controller that cannot be read is an error rather than a silent skip.
     """
+    if deadline is not None and monotonic() >= deadline:
+        return _deferred_outcome(node, lxc_id)
+
     introspect_res = executor.introspect(lxc_id)
     if not introspect_res.ok:
         raise RuntimeError(
@@ -91,6 +130,8 @@ def run_lxc_housekeeping(
         script_id=script_id,
         log_override=log_override,
         dry_run=dry_run,
+        deadline=deadline,
+        monotonic=monotonic,
     )
     outcome = LxcFlowOutcome(changed=result.changed, failed=result.failed, housekeeping_attempted=True)
     for message in result.warnings:

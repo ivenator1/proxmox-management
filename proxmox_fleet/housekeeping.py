@@ -9,8 +9,20 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
+import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 from urllib.parse import urlsplit
 
 from proxmox_fleet.alloy import (
@@ -1620,8 +1632,17 @@ def run_housekeeping(
     script_id: Optional[str],
     log_override: Optional[GuestLogOverride],
     dry_run: bool = False,
+    deadline: Optional[float] = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> HousekeepingResult:
-    """Maintain one already-running guest without entering the update flow."""
+    """Maintain one already-running guest without entering the update flow.
+
+    ``deadline`` is an absolute ``monotonic`` value supplied by the caller (the
+    driver gives each guest a fair slice of the phase budget); ``None`` budgets
+    one pass from the configured ``housekeeping_run_budget_seconds``. Expiry is
+    a deferral, never a failure: work stops at the next safe boundary, durable
+    progress is kept and the summary reports ``Backfill pending``.
+    """
     from proxmox_fleet.housekeeping_cache import clean_guest_caches
     from proxmox_fleet.housekeeping_retention import apply_guest_retention
 
@@ -1633,6 +1654,43 @@ def run_housekeeping(
     if matches_any(settings.lxc_alloy_exclude_list, cluster, lxc_id):
         result.warnings.append("Housekeeping skipped: guest is excluded from Alloy management")
         return result
+
+    budget_deadline = (
+        deadline
+        if deadline is not None
+        else monotonic() + settings.housekeeping_run_budget_seconds
+    )
+    reclaimed = 0
+    archived = 0
+    pruned = 0
+    pending = False
+    findings = False
+    configured = False
+
+    def _expired() -> bool:
+        return monotonic() >= budget_deadline
+
+    def _defer() -> HousekeepingResult:
+        """Stop at a safe boundary; never turn the budget into a failure."""
+        result.changed |= archived > 0
+        result.warnings.append(
+            "housekeeping time budget exhausted; remaining work is deferred to "
+            "the next run (durable progress retained)"
+        )
+        status: Literal["Backfill pending", "Blocked"] = (
+            "Blocked" if result.failed else "Backfill pending"
+        )
+        result.summary = HousekeepingSummary(
+            status=status,
+            bytes_reclaimed=reclaimed,
+            bytes_archived=archived,
+            files_pruned=pruned,
+        )
+        result.warnings = _dedup(result.warnings)
+        return result
+
+    if _expired():
+        return _defer()
 
     # Selection is pure.  Validate it before cache/archive mutation so an
     # unknown override or ambiguous request fails without touching a guest.
@@ -1655,6 +1713,8 @@ def run_housekeeping(
             [],
         )
 
+    if _expired():
+        return _defer()
     try:
         probe = probe_housekeeping(executor, lxc_id, logging_request=logging_request)
     except Exception as exc:  # transport boundary; do not expose source/error bodies
@@ -1671,17 +1731,15 @@ def run_housekeeping(
             result.warnings,
         )
 
-    reclaimed = 0
-    archived = 0
-    pruned = 0
-    pending = False
-    findings = False
-    configured = False
+    if _expired():
+        return _defer()
     key = GuestKey(cluster, node, lxc_id)
     try:
         with CheckpointStore.for_history_dir(
             settings.fleet_history_dir, read_only=dry_run
         ) as store:
+            if _expired():
+                return _defer()
             # Cache safety/cadence does not depend on live delivery or backfill.
             caches = clean_guest_caches(executor, settings, store, key, probe, dry_run=dry_run)
             reclaimed += caches.bytes_reclaimed
@@ -1700,6 +1758,8 @@ def run_housekeeping(
                 result.failed = True
                 result.warnings.append("Housekeeping requires the desired Alloy configuration")
             elif loki_configured:
+                if _expired():
+                    return _defer()
                 prepared = prepare_lxc_logging(
                     executor,
                     settings,
@@ -1772,12 +1832,15 @@ def run_housekeeping(
                             for wire in probe.files
                             if wire["profile"] in probe.recognized
                         ]
+                        if _expired():
+                            return _defer()
                         # Ordinary updates may retain their existing concurrency,
                         # but bounded archive transports never overlap.
                         with _ARCHIVE_LOCK:
                             imported = import_guest_logs(
                                 executor, settings, store, key, name=name,
                                 files=files, dry_run=dry_run,
+                                deadline=budget_deadline, monotonic=monotonic,
                             )
                         archived += imported.bytes_archived
                         result.failed |= imported.failed
@@ -1791,6 +1854,8 @@ def run_housekeeping(
                         not imported.failed and not pending
                     )
                     if can_retain:
+                        if _expired():
+                            return _defer()
                         retained = apply_guest_retention(
                             executor, settings, store, key, probe,
                             prepared.effective_alloy,
@@ -1799,6 +1864,8 @@ def run_housekeeping(
                             ),
                             archive_profiles=eligible,
                             dry_run=dry_run,
+                            deadline=budget_deadline,
+                            monotonic=monotonic,
                         )
                         reclaimed += retained.bytes_reclaimed
                         pruned += retained.files_pruned
@@ -1807,6 +1874,8 @@ def run_housekeeping(
                         result.warnings.extend(retained.warnings)
                         findings |= retained.findings
                         configured |= retained.changed
+                        if retained.deferred:
+                            return _defer()
                     if imported is not None and not dry_run:
                         files = [
                             wire
@@ -1821,6 +1890,8 @@ def run_housekeeping(
                             for wire in files
                         }
                         for source in store.sources(key):
+                            if _expired():
+                                return _defer()
                             canonical = SourceProvenance.parse(source.provenance).canonical_path or source.path
                             identity = (
                                 source.profile, source.log_kind, source.device, source.inode,
@@ -1831,6 +1902,8 @@ def run_housekeeping(
                                     store.clear_source_absent(key, source.source_id)
                             elif not source.absent:
                                 store.mark_source_absent(key, source.source_id)
+                        if _expired():
+                            return _defer()
                         store.purge_tombstones()
     except Exception as exc:  # fail closed without turning maintenance into update rollback
         result.failed = True

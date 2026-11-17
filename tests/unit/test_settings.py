@@ -312,6 +312,7 @@ def test_housekeeping_defaults():
     assert s.housekeeping_journal_keep_free_mb == 512
     assert s.housekeeping_cache_interval_hours == 24
     assert s.housekeeping_backfill_budget_mb == 1024
+    assert s.housekeeping_run_budget_seconds == 1200
     assert s.lxc_housekeeping_exclude_list == []
 
 
@@ -323,12 +324,23 @@ def test_housekeeping_defaults():
         "housekeeping_journal_keep_free_mb",
         "housekeeping_cache_interval_hours",
         "housekeeping_backfill_budget_mb",
+        "housekeeping_run_budget_seconds",
     ],
 )
 @pytest.mark.parametrize("bad", [0, -1])
 def test_housekeeping_positive_int_fields_reject_nonpositive(field, bad):
     with pytest.raises(ValidationError):
         GlobalSettings.model_validate({field: bad})
+
+
+def test_housekeeping_run_budget_is_capped_at_scheduled_hard_timeout():
+    """The phase budget may never exceed the 1800s service cap; 1200 is the max
+    because it leaves 600s for start jitter, history/notify and teardown."""
+    assert GlobalSettings.model_validate(
+        {"housekeeping_run_budget_seconds": 1200}
+    ).housekeeping_run_budget_seconds == 1200
+    with pytest.raises(ValidationError):
+        GlobalSettings.model_validate({"housekeeping_run_budget_seconds": 1201})
 
 
 @pytest.mark.parametrize(
@@ -416,6 +428,7 @@ def test_housekeeping_settings_load_from_yaml(tmp_path):
         "housekeeping_journal_keep_free_mb: 256\n"
         "housekeeping_cache_interval_hours: 12\n"
         "housekeeping_backfill_budget_mb: 512\n"
+        "housekeeping_run_budget_seconds: 600\n"
         "lxc_housekeeping_exclude_list:\n"
         '  - 121\n'
         '  - "beta/129"\n'
@@ -428,6 +441,7 @@ def test_housekeeping_settings_load_from_yaml(tmp_path):
     assert s.housekeeping_journal_keep_free_mb == 256
     assert s.housekeeping_cache_interval_hours == 12
     assert s.housekeeping_backfill_budget_mb == 512
+    assert s.housekeeping_run_budget_seconds == 600
     assert s.lxc_housekeeping_exclude_list == ["121", "beta/129"]
 
 

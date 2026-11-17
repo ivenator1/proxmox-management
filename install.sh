@@ -201,19 +201,32 @@ Type=oneshot
 WorkingDirectory=$REPO_DIR
 ExecStart=$hk_exec
 Environment=PYTHONUNBUFFERED=1
-TimeoutStartSec=3600
+# Hard cap the cooperative 1200s budget with room to finish and exit, so a run
+# started at :20 (below) is gone well before the next top-of-hour work: the
+# 04:00 update and the 00/6 scans. 1800s cap plus the explicit 90s stop timeout
+# below still ends by :51:30 instead of depending on systemd's machine default.
+TimeoutStartSec=1800
+TimeoutStopSec=90
 CPUWeight=10
 IOWeight=10
 EOF
 
+    # Quarter past, not top of hour: the 00/6 scan and the 04:00 update both run
+    # on the hour and share the fleet lock, so an hourly run that started at :00
+    # could hold it across them. Starting at :15 with up to 5 minutes of
+    # RandomizedDelaySec and the service cap above, every run releases by :51:30.
+    # Persistent=false: a missed tick must not catch up at an arbitrary minute
+    # (e.g. right after boot), where a late start could run across the 04:00
+    # update. Work resumes on the next natural :15 tick; skipped hours are
+    # covered by the per-run checkpoint, so no backlog replay is needed.
     cat > "$UNIT_DIR/$HOUSEKEEPING_TIMER" <<EOF
 [Unit]
-Description=Run fleet log housekeeping hourly
+Description=Run fleet log housekeeping hourly at quarter past
 
 [Timer]
-OnCalendar=hourly
+OnCalendar=*-*-* *:15:00
 RandomizedDelaySec=300
-Persistent=true
+Persistent=false
 
 [Install]
 WantedBy=timers.target
@@ -278,9 +291,9 @@ print_summary() {
     if setting_is_true "$hk_enabled"; then
         hk_targets=$(resolve_setting housekeeping_timer_limit)
         if [ -n "$hk_targets" ]; then
-            hk_line="hourly ($HOUSEKEEPING_TIMER -> fleet-update --housekeeping-only --limit $hk_targets)"
+            hk_line="hourly at :15 ($HOUSEKEEPING_TIMER -> fleet-update --housekeeping-only --limit $hk_targets)"
         else
-            hk_line="hourly ($HOUSEKEEPING_TIMER -> fleet-update --housekeeping-only)"
+            hk_line="hourly at :15 ($HOUSEKEEPING_TIMER -> fleet-update --housekeeping-only)"
         fi
     else
         hk_line="disabled (set housekeeping_timer_enabled=true in vars.yml, then re-run install)"
