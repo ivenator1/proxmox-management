@@ -41,6 +41,7 @@ from proxmox_fleet import housekeeping_sources as sources
 from proxmox_fleet.executor import Executor
 from proxmox_fleet.housekeeping_checkpoint import (
     BlobState,
+    CaptureIntent,
     CheckpointError,
     CheckpointStore,
     GuestKey,
@@ -87,6 +88,8 @@ DELIVERY_ARCHIVE = "archive"
 JOB_LABEL = "lxc-file"
 #: Typed failure code for a PBS task row an earlier build reassigned to another task.
 _TASK_REASSIGNED_CODE = "task-identity-reassigned"
+#: Typed failure code for an initial row that contradicts its released capture.
+_RELEASED_CAPTURE_MISMATCH_CODE = "released-capture-mismatch"
 _APP_BY_PROFILE = {"npm": "nginxproxymanager", "pbs": "proxmox-backup"}
 _VALID_COMPRESSION = ("plain", "gzip", "zstd")
 _VALID_PROFILE = ("npm", "pbs")
@@ -844,6 +847,24 @@ def _select_read_wire(
 ) -> Optional[Dict[str, Any]]:
     if complete_for_current:
         return None
+    if blob is not None and blob.released:
+        # A released spool blob is a terminal frozen-prefix acknowledgement,
+        # not readable current content.  Without a live probe there is nothing
+        # left to read.  With one, the same rules as an unreleased frozen
+        # capture apply, except that only live bytes may supply new data: a
+        # completed active prefix stays with the live reader, and any closed
+        # continuation is read from the live file.
+        if wire is None:
+            return None
+        if (
+            (sources.is_prefix_complete(record) or record.acknowledged)
+            and wire["is_active"]
+        ):
+            # An already-acknowledged historical fact (or a complete frozen
+            # prefix) does not open a live active tail for archive reads;
+            # native growth stays with the live reader.
+            return None
+        return _live_read_wire(wire)
     if blob is not None and blob.captured and blob.sha256:
         if record.capture_id == blob.capture_id:
             provenance = sources.SourceProvenance.parse(record.provenance)
@@ -915,7 +936,13 @@ def _build_plan(
             source_id, generation = sources.next_generation(existing_ids, base_id)
         # A fresh generation of an *existing* source must never inherit the
         # previous generation's frozen blob — that blob belongs to the old inode.
-        attached = blob if (blob is not None and fresh_manifest_source) else None
+        # A released blob is a terminal frozen-prefix proof, never readable
+        # bytes or current-file coverage for any later generation.
+        attached = (
+            blob
+            if (blob is not None and fresh_manifest_source and not blob.released)
+            else None
+        )
         fresh_provenance = sources.SourceProvenance.fresh(
             reference,
             attached.capture_id if attached is not None else None,
@@ -1231,6 +1258,184 @@ def _restore_reassigned_source(
         store.mark_source_absent(key, record.source_id)
 
 
+def _exact_released_initial_proof(
+    record: SourceRecord,
+    blob: Optional[BlobState],
+    intent_capture_id: str,
+    manifest_by_blob_path: Mapping[str, Optional[Dict[str, Any]]],
+    expected_by_source: Mapping[str, Optional[BlobState]],
+) -> bool:
+    """Exact released-capture membership for one ack-zero initial row.
+
+    Release happens only after the immutable frozen prefix was acknowledged, so
+    a retained, captured and released blob whose exact bytes/identity match one
+    single frozen manifest and expected entry proves the *original* initial
+    source was terminal.  It proves nothing about decoded bytes, a later file
+    generation, the current file or an owned deletion.  Any mismatch or
+    duplicate is contradictory and must fail closed.
+    """
+    if blob is None or not blob.captured or not blob.released:
+        return False
+    if blob.sha256 is None or not _SHA256_RE.match(blob.sha256):
+        return False
+    if blob.captured_bytes is None or blob.captured_bytes != blob.high_water_size:
+        return False
+    if blob.capture_id != intent_capture_id:
+        return False
+    if not record.in_initial_manifest or record.acknowledged or record.digest is not None:
+        return False
+    if record.capture_id is None or record.blob_path is None:
+        return False
+    if (blob.capture_id, blob.blob_path) != (record.capture_id, record.blob_path):
+        return False
+    if (blob.source_id, blob.source_path) != (record.source_id, record.path):
+        return False
+    if (record.device, record.inode) != (blob.device, blob.inode):
+        return False
+    if record.compression != blob.compression or record.size != blob.high_water_size:
+        return False
+    entry = manifest_by_blob_path.get(record.blob_path)
+    expected = expected_by_source.get(record.source_id)
+    if entry is None or expected is None:
+        return False
+    if (
+        entry.get("capture_id") != blob.capture_id
+        or entry.get("path") != record.path
+        or entry.get("profile") != record.profile
+        or entry.get("log_kind") != record.log_kind
+        or entry.get("device") != blob.device
+        or entry.get("inode") != blob.inode
+        or entry.get("size") != blob.high_water_size
+        or entry.get("compression") != blob.compression
+    ):
+        return False
+    if base_source_id(record.profile, record.log_kind, record.path) != record.source_id:
+        return False
+    if (
+        expected.capture_id,
+        expected.blob_path,
+        expected.source_id,
+        expected.source_path,
+        expected.device,
+        expected.inode,
+        expected.compression,
+        expected.high_water_size,
+    ) != (
+        blob.capture_id,
+        blob.blob_path,
+        blob.source_id,
+        blob.source_path,
+        blob.device,
+        blob.inode,
+        blob.compression,
+        blob.high_water_size,
+    ):
+        return False
+    provenance = sources.SourceProvenance.parse(record.provenance)
+    if (
+        provenance.complete
+        or provenance.coverage_conflict
+        or provenance.generation != 1
+        or provenance.capture_id != blob.capture_id
+        or provenance.canonical_path != record.path
+        or provenance.profile != record.profile
+        or provenance.log_kind != record.log_kind
+    ):
+        return False
+    return True
+
+
+def _recover_released_initial_sources(
+    store: CheckpointStore,
+    key: GuestKey,
+    state: "_ImportState",
+    wires: Sequence[Dict[str, Any]],
+    intent: Optional[CaptureIntent],
+    records: Sequence[SourceRecord],
+) -> bool:
+    """Acknowledge an absent initial row from its exact terminal capture proof.
+
+    The old purge deleted acknowledged initial rows while the frozen capture
+    manifest and its released blobs remained.  A later manifest replay then
+    recreated an ack-zero row and every run tried to read the released bytes.
+    For the original identity that is now absent, the released capture restores
+    only the historical manifest acknowledgement (one atomic store call).  It
+    deliberately leaves ``complete``/digest/progress unset, so no current-file
+    coverage, prune authorisation or fabricated decoded identity can result.
+    A contradictory row is reported and left blocked; a row with no released
+    proof is left to the normal readable-blob path.
+    """
+    if store.pending_batch(key) is not None:
+        # An unacknowledged body stays byte-identical; only HTTP 204 may
+        # advance it.  Never ACK a source around a pending batch.
+        return False
+    if intent is None or intent.state != "complete":
+        return False
+    manifest_by_blob_path: Dict[str, Optional[Dict[str, Any]]] = {}
+    for entry in intent.manifest:
+        if not isinstance(entry, dict) or not entry.get("blob_path"):
+            continue
+        blob_path = str(entry["blob_path"])
+        manifest_by_blob_path[blob_path] = (
+            None if blob_path in manifest_by_blob_path else entry
+        )
+    expected_by_source: Dict[str, Optional[BlobState]] = {}
+    for expected in intent.expected:
+        expected_by_source[expected.source_id] = (
+            None if expected.source_id in expected_by_source else expected
+        )
+    present_inodes = {(wire["device"], wire["inode"]) for wire in wires}
+    captured_by_key: Optional[Dict[Tuple[str, str], BlobState]] = None
+    recovered = 0
+    mismatched = 0
+    first_mismatch: Optional[str] = None
+    for record in records:
+        if state.stop_for_deadline():
+            break
+        if record.acknowledged or not record.in_initial_manifest:
+            continue
+        # The exact original identity is still live: read/verify its bytes.
+        # A different inode at the same path is a replacement, so the original
+        # identity is absent and its terminal ACK may be restored independently.
+        if (record.device, record.inode) in present_inodes:
+            continue
+        if record.capture_id is None or record.blob_path is None:
+            continue
+        if captured_by_key is None:
+            # One indexed read per planning pass; a normal run with no ack-zero
+            # initial rows never loads the blob table at all.
+            captured_by_key = {
+                (blob.capture_id, blob.blob_path): blob
+                for blob in store.captured_blobs(key)
+            }
+        blob = captured_by_key.get((record.capture_id, record.blob_path))
+        if blob is None or not blob.released:
+            continue
+        if not _exact_released_initial_proof(
+            record, blob, intent.capture_id, manifest_by_blob_path, expected_by_source
+        ):
+            mismatched += 1
+            if first_mismatch is None:
+                first_mismatch = record.source_id
+            continue
+        store.mark_source_acknowledged(key, record.source_id)
+        recovered += 1
+    if recovered:
+        state.warnings.append(
+            f"housekeeping import: restored historical initial acknowledgement for {recovered} "
+            "released capture(s); current coverage not asserted"
+        )
+    if mismatched:
+        state.failed = True
+        first = first_mismatch[:12] if first_mismatch else "?"
+        state.warnings.append(
+            f"housekeeping import: {mismatched} initial-manifest row(s) contradict their "
+            f"released capture (first {first}, {_RELEASED_CAPTURE_MISMATCH_CODE}); "
+            "retained unacknowledged, deletion blocked"
+        )
+    return recovered > 0
+
+
 def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[_FilePlan]:
     store = state.store
     key = state.key
@@ -1239,6 +1444,12 @@ def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[
     _recover_reassigned_sources(store, key, state)
     intent = store.capture_intent(key)
     records = list(store.sources(key))
+    if _recover_released_initial_sources(store, key, state, wires, intent, records):
+        # Only an ACK mutation needs a fresh read; the common path keeps the
+        # single source scan.
+        records = list(store.sources(key))
+    if state.stop_for_deadline():
+        return []
     by_inode, by_path = _record_indexes(records)
     record: Optional[SourceRecord]
     blob_by_source: Dict[str, BlobState] = {}
@@ -1299,8 +1510,13 @@ def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[
         same_generation = record is not None and sources.same_generation(record, wire, current_paths)
         # A frozen manifest identity (rename or first capture) is always planned;
         # otherwise a live/current tail that is not part of the frozen initial
-        # manifest is left to the live Alloy reader.
-        frozen_identity = blob is not None and (blob.device, blob.inode) == (wire["device"], wire["inode"])
+        # manifest is left to the live Alloy reader.  A released capture is a
+        # terminal proof, not a frozen identity for a later file generation.
+        frozen_identity = (
+            blob is not None
+            and not blob.released
+            and (blob.device, blob.inode) == (wire["device"], wire["inode"])
+        )
         if (
             not same_generation
             and not frozen_identity
@@ -1335,6 +1551,12 @@ def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[
             if record is not None and sources.is_prefix_complete(record):
                 continue
             captured = store.captured_blob(key, blob.capture_id, blob.blob_path) or blob
+            if captured.released:
+                # The historical initial prefix was resolved.  Never recreate
+                # an ack-zero row or read the deleted spool bytes; an existing
+                # exact row was already restored above, and anything else is
+                # deliberately left to the blocked path.
+                continue
             plans.append(
                 _build_plan(
                     store,
@@ -1957,6 +2179,10 @@ def _rebuild_pending(state: _ImportState, executor: Executor, pending: PendingBa
 
 
 def _blob_or_live_wire(record: SourceRecord, blob: Optional[BlobState]) -> Optional[Dict[str, Any]]:
+    if blob is not None and blob.released:
+        # The released spool bytes are still a terminal frozen-prefix proof,
+        # never a readable range; a stale retry must fail closed instead.
+        return None
     if blob is not None and blob.captured:
         return _blob_read_wire(blob, record)
     wire = {

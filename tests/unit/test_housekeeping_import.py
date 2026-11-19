@@ -16,8 +16,10 @@ import http.server
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -30,6 +32,7 @@ from proxmox_fleet import housekeeping_sources as sources
 from proxmox_fleet.housekeeping_checkpoint import (
     CheckpointStore,
     GuestKey,
+    ProgressDelta,
     PruneIntent,
     SourceIdentity,
 )
@@ -2560,3 +2563,318 @@ def test_real_4xx_remains_failure_when_clock_expires(env):
     assert len(server.requests) == 1
     assert store.pending_batch(KEY) is not None  # exact body retained for repair
     assert store.initial_manifest_state(KEY).acknowledged == 0
+
+
+# --------------------------------------------------------------------------- #
+# Legacy tombstone purge + permanently retained capture manifest
+# --------------------------------------------------------------------------- #
+
+def _legacy_purge_initial_sources(store: CheckpointStore) -> None:
+    """Delete source rows exactly like the pre-fix 30-day purge did.
+
+    The checkpoint now retains initial-manifest rows, but deployed databases
+    were already purged. Removing only the source rows preserves the guest,
+    the frozen capture manifest and the released blob ownership that the bug
+    left behind.
+    """
+    conn = sqlite3.connect(str(store.path))
+    try:
+        conn.execute(
+            "DELETE FROM source WHERE cluster = ? AND node = ? AND lxc_id = ?", KEY.tuple
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _released_initial_capture(store: CheckpointStore, path: str):
+    intent = store.capture_intent(KEY)
+    assert intent is not None and intent.state == "complete"
+    entry = next(item for item in intent.manifest if item["path"] == path)
+    blob = store.captured_blob(KEY, entry["capture_id"], entry["blob_path"])
+    assert blob is not None and blob.released and blob.sha256
+    return entry, blob
+
+
+def _resurrect_initial_row(
+    store: CheckpointStore,
+    path: str,
+    *,
+    identity: Optional[SourceIdentity] = None,
+    provenance: Optional[Dict[str, Any]] = None,
+):
+    """Recreate the ack-zero row the old second manifest loop wrote."""
+    entry, blob = _released_initial_capture(store, path)
+    record = store.record_source(
+        KEY,
+        blob.source_id,
+        hi._identity(entry) if identity is None else identity,
+        provenance=(
+            sources.SourceProvenance.fresh(entry, blob.capture_id).as_dict()
+            if provenance is None
+            else provenance
+        ),
+        in_initial_manifest=True,
+        capture_id=blob.capture_id,
+        blob_path=blob.blob_path,
+    )
+    return record, entry, blob
+
+
+def _import_initial_released(guest: Path, executor: FakeExecutor, store: CheckpointStore, path: str, payload: bytes):
+    _write(guest, path, payload)
+    with LokiServer() as server:
+        result = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[_wire(guest, path)], sleep=lambda _s: None,
+        )
+    assert result.failed is False and result.pending is False
+    intent = store.capture_intent(KEY)
+    assert intent is not None and intent.state == "complete"
+    blobs = store.captured_blobs(KEY, intent.capture_id)
+    assert blobs and all(blob.released for blob in blobs)
+    return next(record for record in store.sources(KEY) if record.path == path)
+
+
+def test_purged_released_initial_source_empty_probe_never_reads_or_recreates(env):
+    guest, _spool, executor, store = env
+    path = "/data/logs/access.log.1"
+    _import_initial_released(guest, executor, store, path, b"alpha\nbeta\n")
+    _legacy_purge_initial_sources(store)
+
+    assert store.sources(KEY) == []
+    snapshots = executor.snapshot_calls
+    releases = executor.release_calls
+    captures = executor.capture_calls
+    with LokiServer() as server:
+        result = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[], sleep=lambda _s: None,
+        )
+    assert result.failed is False
+    assert result.pending is False
+    assert result.covered_files == []
+    assert server.requests == []
+    assert executor.snapshot_calls == snapshots
+    assert executor.release_calls == releases
+    assert executor.capture_calls == captures
+    # The terminal released blob must not resurrect a fresh ack-zero row.
+    assert store.sources(KEY) == []
+    state = store.initial_manifest_state(KEY)
+    assert state.remaining == 0 and state.acknowledged == 0
+    assert not any("conflict" in warning or "missing" in warning.lower() for warning in result.warnings)
+
+
+def test_resurrected_ack_zero_initial_row_recovers_released_capture_ack(env):
+    guest, _spool, executor, store = env
+    path = "/data/logs/access.log.1"
+    _import_initial_released(guest, executor, store, path, b"alpha\nbeta\n")
+    _legacy_purge_initial_sources(store)
+    resurrected, _entry, blob = _resurrect_initial_row(store, path)
+    assert resurrected.acknowledged is False and resurrected.digest is None
+    assert sources.SourceProvenance.parse(resurrected.provenance).complete is False
+    assert store.initial_manifest_state(KEY).remaining == 1
+
+    snapshots = executor.snapshot_calls
+    releases = executor.release_calls
+    with LokiServer() as server:
+        result = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[], sleep=lambda _s: None,
+        )
+    assert result.failed is False and result.pending is False
+    assert result.covered_files == []
+    assert server.requests == []
+    assert executor.snapshot_calls == snapshots
+    assert executor.release_calls == releases
+
+    restored = store.source(KEY, blob.source_id)
+    assert restored is not None
+    assert restored.acknowledged is True
+    # ACK-only recovery: no reconstructed digest, completed prefix, decoded
+    # identity or progress.  Current-file coverage is therefore impossible.
+    assert restored.digest is None
+    provenance = sources.SourceProvenance.parse(restored.provenance)
+    assert provenance.complete is False
+    assert provenance.raw_sha256 is None
+    assert provenance.blob_sha256 is None
+    assert provenance.decoded_sha256 is None
+    assert provenance.decoded_bytes == 0
+    assert restored.decoded_offset == 0
+    assert sources.is_prefix_complete(restored) is False
+    assert sources.current_coverage(restored, None) is None
+    state = store.initial_manifest_state(KEY)
+    assert state.remaining == 0 and state.acknowledged == 1
+
+
+def test_resurrected_initial_row_contradictory_release_stays_blocked(env):
+    guest, _spool, executor, store = env
+    path = "/data/logs/access.log.1"
+    _import_initial_released(guest, executor, store, path, b"alpha\nbeta\n")
+    _legacy_purge_initial_sources(store)
+    entry, blob = _released_initial_capture(store, path)
+    contradictory = replace(hi._identity(entry), size=entry["size"] + 1)
+    _resurrect_initial_row(store, path, identity=contradictory)
+
+    snapshots = executor.snapshot_calls
+    with LokiServer() as server:
+        result = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[], sleep=lambda _s: None,
+        )
+    assert result.failed is True
+    assert result.covered_files == []
+    assert server.requests == []
+    assert executor.snapshot_calls == snapshots  # released bytes are never read
+    assert any("released capture" in warning for warning in result.warnings)
+
+    blocked = store.source(KEY, blob.source_id)
+    assert blocked is not None
+    assert blocked.acknowledged is False
+    assert blocked.digest is None
+    assert sources.SourceProvenance.parse(blocked.provenance).complete is False
+    assert store.initial_manifest_state(KEY).remaining == 1
+
+
+def test_resurrected_initial_row_unreleased_capture_is_not_an_ack_proof(env):
+    guest, spool, executor, store = env
+    path = "/data/logs/access.log.1"
+    log = _write(guest, path, b"alpha\nbeta\n")
+    wire = _wire(guest, path)
+    with LokiServer(script=[(400, None)], default=400) as server:
+        first = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert first.failed is True
+    pending = store.pending_batch(KEY)
+    assert pending is not None
+    assert store.discard_pending_batch(KEY, pending.batch_id) is True
+
+    record = next(item for item in store.sources(KEY) if item.path == path)
+    assert record.acknowledged is False
+    intent = store.capture_intent(KEY)
+    assert intent is not None
+    blob = store.captured_blob(KEY, intent.capture_id, record.blob_path)
+    assert blob is not None and blob.captured and not blob.released
+
+    # The source and its still-unreleased spool bytes are both gone: only an
+    # actual read could acknowledge it, so the row must stay unresolved.
+    log.unlink()
+    spool_capture = Path(spool) / intent.capture_id
+    for child in spool_capture.rglob("*"):
+        if child.is_file():
+            child.unlink()
+    snapshots = executor.snapshot_calls
+    with LokiServer() as server:
+        result = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[], sleep=lambda _s: None,
+        )
+    assert result.failed is True
+    assert result.covered_files == []
+    assert server.requests == []
+    assert executor.snapshot_calls > snapshots  # a real read was attempted
+    unchanged = store.source(KEY, record.source_id)
+    assert unchanged is not None
+    assert unchanged.acknowledged is False
+    assert unchanged.digest is None
+    assert sources.SourceProvenance.parse(unchanged.provenance).complete is False
+    assert store.initial_manifest_state(KEY).remaining == 1
+
+
+@pytest.mark.parametrize("resurrected", [False, True])
+@pytest.mark.parametrize("mutation", ["grown", "replaced"])
+def test_purged_initial_source_present_live_file_is_read_from_live_bytes(
+    env, mutation, resurrected
+):
+    guest, _spool, executor, store = env
+    path = "/data/logs/access.log.1"
+    original = b"alpha\nbeta\n"
+    first_record = _import_initial_released(guest, executor, store, path, original)
+    old_digest = first_record.digest
+    _legacy_purge_initial_sources(store)
+    if resurrected:
+        _resurrect_initial_row(store, path)
+    else:
+        assert store.sources(KEY) == []
+
+    log = guest / path.lstrip("/")
+    if mutation == "grown":
+        before = os.stat(log)
+        with log.open("ab") as handle:
+            handle.write(b"gamma\n")
+        after = os.stat(log)
+        assert (after.st_dev, after.st_ino) == (before.st_dev, before.st_ino)
+        current = original + b"gamma\n"
+    else:
+        before = os.stat(log)
+        replacement = log.with_name(log.name + ".tmp")
+        replacement.write_bytes(b"replacement\ndata\n")
+        os.replace(replacement, log)
+        after = os.stat(log)
+        assert (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
+        current = b"replacement\ndata\n"
+    wire = _wire(guest, path)
+    with LokiServer() as server:
+        result = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert result.failed is False and result.pending is False
+    assert server.requests
+    assert _reconstruct(_iter_entries(server)) == current
+    assert _reconstruct(_iter_entries(server)) == log.read_bytes()
+
+    complete_records = [
+        item for item in store.sources(KEY)
+        if item.path == path and sources.is_prefix_complete(item)
+    ]
+    assert len(complete_records) == 1
+    record = complete_records[0]
+    assert record.acknowledged is True
+    assert record.digest == hashlib.sha256(current).hexdigest()
+    assert record.digest != old_digest
+    assert {entry["path"] for entry in result.covered_files} == {path}
+    if resurrected and mutation == "replaced":
+        # The absent original identity only restored its historical ACK; the
+        # replacement is archived as its own generation.
+        original_row = store.source(KEY, hi.base_source_id("npm", "application", path))
+        assert original_row is not None
+        assert original_row.acknowledged is True
+        assert original_row.digest is None
+        assert sources.is_prefix_complete(original_row) is False
+    assert store.initial_manifest_state(KEY).remaining == 0
+
+
+def test_stale_pending_never_reads_released_initial_blob(env):
+    guest, _spool, executor, store = env
+    path = "/data/logs/access.log.1"
+    record = _import_initial_released(guest, executor, store, path, b"alpha\n")
+    store.save_pending_batch(
+        KEY,
+        "stale-released",
+        b'{"streams":[]}',
+        [
+            ProgressDelta(
+                source_id=record.source_id,
+                decoded_offset=record.decoded_offset,
+                line_number=record.line_number or 1,
+                fragment_index=record.fragment_index,
+                stream_ts_ns=1,
+                acknowledged=True,
+                digest=record.digest,
+            )
+        ],
+        created_ns=1,
+    )
+    snapshots = executor.snapshot_calls
+    with LokiServer() as server:
+        result = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[_wire(guest, path)], sleep=lambda _s: None,
+        )
+    assert result.failed is True
+    assert executor.snapshot_calls == snapshots  # no released-blob read
+    assert server.requests == []
+    assert store.pending_batch(KEY) is not None  # exact stale body retained
