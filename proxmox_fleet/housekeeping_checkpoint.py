@@ -27,7 +27,10 @@ Invariants
   so identical node/LXC ids in different clusters never collide.
 * Tombstones (sources whose files have disappeared) survive for
   :data:`ABSENT_TOMBSTONE_SECONDS` and are only ever removed by an explicit
-  :meth:`CheckpointStore.purge_tombstones` call — never automatically.
+  :meth:`CheckpointStore.purge_tombstones` call — never automatically.  Source
+  rows recorded by the frozen initial capture manifest are never tombstone-
+  purged: the permanent manifest keeps naming their blob, so the row (and its
+  acknowledged progress) must outlive the file.
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ SCHEMA_VERSION = 1
 #: Outer Loki push-body limit (plan: at most 512 KiB encoded body per request).
 DEFAULT_PENDING_BODY_LIMIT = 512 * 1024
 
-#: Tombstones are pruned only after their file has been absent this long.
+#: Non-manifest tombstones are pruned only after their file has been absent this long.
 ABSENT_TOMBSTONE_SECONDS = 30 * 24 * 60 * 60
 
 #: Database filename inside ``fleet_history_dir``.
@@ -1885,6 +1888,13 @@ class CheckpointStore:
         still own quarantined bytes are retained regardless of the absence
         window: an intent whose source row vanished would make ownership
         unknowable, so it must keep its row here to recover or Block explicitly.
+
+        Sources recorded by the frozen initial capture manifest are likewise
+        retained forever.  Their row is the durable link between the manifest's
+        expected blob and the import progress that acknowledged it; a released
+        blob is proof of the frozen prefix's ACK, not permission to forget the
+        row.  Deleting it would let planning recreate a fresh ACK-0 row for a
+        blob that has already been released (and probably deleted).
         """
         if absent_seconds < 0:
             raise ValueError("absent_seconds must be >= 0")
@@ -1893,6 +1903,7 @@ class CheckpointStore:
             """
             DELETE FROM source
             WHERE absent_since_ns IS NOT NULL AND absent_since_ns <= ?
+                AND in_initial_manifest = 0
                 AND acknowledged = 1
                 AND NOT EXISTS (
                     SELECT 1 FROM pending_batch

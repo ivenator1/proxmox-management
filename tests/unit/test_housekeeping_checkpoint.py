@@ -892,6 +892,64 @@ def test_absence_never_discards_unacknowledged_or_owned_capture_progress(tmp_pat
         assert store.source(_key(), "src-1") is not None
 
 
+def test_purge_tombstones_retains_acknowledged_initial_manifest_source(tmp_path):
+    """A released blob proves the frozen prefix, not that its source row is disposable.
+
+    The permanent capture manifest still names this source row's blob. Deleting
+    the row would let planning recreate it with ACK-0 and read the released
+    (deleted) blob, so the completed initial-manifest row survives the 30-day
+    tombstone sweep. Ordinary completed non-initial history still ages out.
+    """
+    now = time.time_ns()
+    blob = _expected_blob()
+    with _store(tmp_path) as store:
+        store.begin_capture(
+            _key(),
+            "cap-1",
+            [{"path": blob.source_path, "device": blob.device, "inode": blob.inode}],
+            [blob],
+        )
+        store.mark_blob_captured(
+            _key(), "cap-1", blob.blob_path, sha256="a" * 64, captured_bytes=blob.high_water_size
+        )
+        store.finish_capture(_key(), "cap-1")
+        store.release_blob(_key(), "cap-1", blob.blob_path, released_ns=now - DAY_NS)
+        store.record_source(
+            _key(),
+            "src-1",
+            _identity(),
+            provenance={"complete": True, "complete_size": 4096},
+            in_initial_manifest=True,
+            capture_id="cap-1",
+            blob_path=blob.blob_path,
+            digest="b" * 64,
+        )
+        store.mark_source_acknowledged(_key(), "src-1")
+        # Completed, non-manifest history still purges after the same window.
+        store.record_source(_key(), "src-2", _identity(path="/data/logs/error.log", inode=2))
+        store.mark_source_acknowledged(_key(), "src-2")
+        # Unacknowledged history stays protected by the existing ACK guard.
+        store.record_source(_key(), "src-3", _identity(path="/data/logs/queue.log", inode=3))
+        store.mark_source_absent(_key(), "src-1", ts_ns=now)
+        store.mark_source_absent(_key(), "src-2", ts_ns=now)
+        store.mark_source_absent(_key(), "src-3", ts_ns=now)
+
+        assert store.purge_tombstones(now_ts_ns=now + 100 * DAY_NS) == 1
+
+        retained = store.source(_key(), "src-1")
+        assert retained is not None
+        assert retained.in_initial_manifest is True
+        assert retained.acknowledged is True
+        assert retained.absent is True
+        assert (retained.capture_id, retained.blob_path) == ("cap-1", blob.blob_path)
+        assert retained.digest == "b" * 64
+        assert retained.provenance == {"complete": True, "complete_size": 4096}
+        manifest_state = store.initial_manifest_state(_key())
+        assert (manifest_state.total, manifest_state.remaining) == (1, 0)
+        assert store.source(_key(), "src-2") is None
+        assert store.source(_key(), "src-3") is not None
+
+
 def test_purge_tombstones_retains_unresolved_prune_intent_then_releases(tmp_path):
     now = time.time_ns()
     with _store(tmp_path) as store:
