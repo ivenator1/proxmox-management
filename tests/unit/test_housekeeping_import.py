@@ -2290,8 +2290,10 @@ def test_poisoned_task_row_with_mismatching_proof_stays_blocked(env):
 # Completed-prune inode reuse (numeric NPM rotations)
 # --------------------------------------------------------------------------- #
 
+NPM_CANONICAL_ROTATION = "/data/logs/letsencrypt.log.1"
 NPM_OLD_ROTATION = "/data/logs/letsencrypt.log.48"
 NPM_NEW_ROTATION = "/data/logs/letsencrypt.log.31"
+NPM_LATER_ROTATION = "/data/logs/letsencrypt.log.33"
 
 
 def _record_terminal_prune(
@@ -2301,19 +2303,21 @@ def _record_terminal_prune(
     intent_id: str = "prune-1",
     state: str = "done",
     digest: Optional[str] = None,
+    path: Optional[str] = None,
+    source_id: Optional[str] = None,
 ) -> PruneIntent:
     """Record the durable prune proof production left for an archived file."""
     provenance = sources.SourceProvenance.parse(record.provenance)
     intent = PruneIntent(
         intent_id=intent_id,
         key=record.key,
-        path=provenance.canonical_path or record.path,
+        path=path or provenance.canonical_path or record.path,
         quarantine_path=f"/var/tmp/fleet-housekeeping-quarantine/{intent_id}",
         device=record.device,
         inode=record.inode,
         size=provenance.complete_size,
         mtime_ns=record.mtime_ns,
-        source_id=record.source_id,
+        source_id=record.source_id if source_id is None else source_id,
         digest=record.digest if digest is None else digest,
         state="pending",
     )
@@ -2348,25 +2352,49 @@ def _poison_numeric_reuse(
     assert poisoned is not None and poisoned.path == new_path
 
 
-def test_completed_prune_inode_reuse_starts_independent_generation(env):
+def _suffix_source_id(store: CheckpointStore, source_id: str, suffix: str = ".g2.g2.g2") -> str:
+    """Mirror a production row whose prior renames suffixed its source id."""
+    renamed = source_id + suffix
+    conn = sqlite3.connect(str(store.path))
+    try:
+        conn.execute(
+            "UPDATE source SET source_id = ? WHERE cluster = ? AND node = ? AND lxc_id = ? AND source_id = ?",
+            (renamed, *KEY.tuple, source_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return renamed
+
+
+@pytest.mark.parametrize(
+    ("archive_path", "prune_path"),
+    [
+        (NPM_OLD_ROTATION, NPM_OLD_ROTATION),
+        (NPM_CANONICAL_ROTATION, NPM_OLD_ROTATION),
+    ],
+)
+def test_completed_prune_inode_reuse_starts_independent_generation(
+    env, archive_path: str, prune_path: str
+):
     """A replacement on a pruned inode is imported once, not appended to history."""
     guest, _spool, executor, store = env
     old_data = b"certificate one\nline two\n"
     new_data = b"renewed certificate for another host\nsecond line\nthird line\n"
-    _write(guest, NPM_OLD_ROTATION, old_data)
+    _write(guest, archive_path, old_data)
     with LokiServer() as server:
         first = hi.import_guest_logs(
             executor, _settings(server.url), store, KEY, name="npm-ct",
-            files=[_wire(guest, NPM_OLD_ROTATION)], sleep=lambda _s: None,
+            files=[_wire(guest, archive_path)], sleep=lambda _s: None,
         )
     assert first.failed is False
 
-    old_record = next(record for record in store.sources(KEY) if record.path == NPM_OLD_ROTATION)
+    old_record = next(record for record in store.sources(KEY) if record.path == archive_path)
     old_id = old_record.source_id
     assert old_record.acknowledged
     assert old_record.digest == hashlib.sha256(old_data).hexdigest()
-    _record_terminal_prune(store, old_record)
-    _reuse_inode(guest, NPM_OLD_ROTATION, NPM_NEW_ROTATION, new_data)
+    _record_terminal_prune(store, old_record, path=prune_path)
+    _reuse_inode(guest, archive_path, NPM_NEW_ROTATION, new_data)
     wire = _wire(guest, NPM_NEW_ROTATION)
 
     with LokiServer() as server:
@@ -2378,14 +2406,14 @@ def test_completed_prune_inode_reuse_starts_independent_generation(env):
     assert len(result.notifying_warnings) == 1
     warning = result.notifying_warnings[0]
     assert warning in result.warnings
-    assert NPM_OLD_ROTATION in warning and NPM_NEW_ROTATION in warning
+    assert archive_path in warning and NPM_NEW_ROTATION in warning
     assert "completed-prune-inode-reuse" in warning
     assert _reconstruct(_iter_entries(server)) == new_data
 
     retained = store.source(KEY, old_id)
     assert retained is not None
     retained_provenance = sources.SourceProvenance.parse(retained.provenance)
-    assert retained.path == NPM_OLD_ROTATION
+    assert retained.path == prune_path
     assert retained.digest == old_record.digest
     assert retained.acknowledged
     assert retained_provenance.complete is True
@@ -2422,26 +2450,59 @@ def test_completed_prune_inode_reuse_starts_independent_generation(env):
 
 
 def test_poisoned_completed_prune_inode_reuse_row_recovers(env):
-    """Exactly the production row (path rewritten, old ACK/digest retained) heals."""
+    """The production row (canonical .1, prune .48, poisoned .31 then .33) heals."""
     guest, _spool, executor, store = env
     old_data = b"first archived letsencrypt rotation\n" * 2
     new_data = b"new letsencrypt rotation content\n" * 3
-    _write(guest, NPM_OLD_ROTATION, old_data)
+    _write(guest, NPM_CANONICAL_ROTATION, old_data)
     with LokiServer() as server:
         first = hi.import_guest_logs(
             executor, _settings(server.url), store, KEY, name="npm-ct",
-            files=[_wire(guest, NPM_OLD_ROTATION)], sleep=lambda _s: None,
+            files=[_wire(guest, NPM_CANONICAL_ROTATION)], sleep=lambda _s: None,
         )
     assert first.failed is False
 
-    old_record = next(record for record in store.sources(KEY) if record.path == NPM_OLD_ROTATION)
-    old_id = old_record.source_id
-    _record_terminal_prune(store, old_record)
-    _reuse_inode(guest, NPM_OLD_ROTATION, NPM_NEW_ROTATION, new_data)
+    old_record = next(
+        record for record in store.sources(KEY) if record.path == NPM_CANONICAL_ROTATION
+    )
+    old_id = _suffix_source_id(store, old_record.source_id)
+    old_record = store.source(KEY, old_id)
+    assert old_record is not None
+    assert old_id.endswith(".g2.g2.g2")
+    provenance = sources.SourceProvenance.parse(old_record.provenance)
+    assert provenance.canonical_path == NPM_CANONICAL_ROTATION
+
+    # An unrelated done capsule on the same inode, digest, size and canonical
+    # path but a different source id was recorded first.  It must not mask the
+    # row's own completed deletion under the rotation name.
+    unrelated = PruneIntent(
+        intent_id="prune-unrelated",
+        key=KEY,
+        path=NPM_CANONICAL_ROTATION,
+        quarantine_path="/var/tmp/fleet-housekeeping-quarantine/prune-unrelated",
+        device=old_record.device,
+        inode=old_record.inode,
+        size=provenance.complete_size,
+        mtime_ns=old_record.mtime_ns,
+        source_id="unrelated-source-id",
+        digest=old_record.digest,
+        state="pending",
+    )
+    store.record_prune_intent(unrelated)
+    store.resolve_prune_intent("prune-unrelated", "done")
+    _record_terminal_prune(store, old_record, path=NPM_OLD_ROTATION)
+
+    _reuse_inode(guest, NPM_CANONICAL_ROTATION, NPM_NEW_ROTATION, new_data)
     wire = _wire(guest, NPM_NEW_ROTATION)
     _poison_numeric_reuse(guest, store, old_record, new_path=NPM_NEW_ROTATION, wire=wire)
+    observed_at_31 = store.source(KEY, old_id)
+    assert observed_at_31 is not None and observed_at_31.path == NPM_NEW_ROTATION
+    (guest / NPM_NEW_ROTATION.lstrip("/")).rename(guest / NPM_LATER_ROTATION.lstrip("/"))
+    wire = _wire(guest, NPM_LATER_ROTATION)
+    _poison_numeric_reuse(guest, store, old_record, new_path=NPM_LATER_ROTATION, wire=wire)
     poisoned = store.source(KEY, old_id)
     assert poisoned is not None
+    assert poisoned.path == NPM_LATER_ROTATION
     assert poisoned.digest == old_record.digest
     assert sources.SourceProvenance.parse(poisoned.provenance).coverage_conflict is True
 
@@ -2453,8 +2514,8 @@ def test_poisoned_completed_prune_inode_reuse_row_recovers(env):
     assert result.failed is False
     assert len(result.notifying_warnings) == 1
     assert result.notifying_warnings[0] in result.warnings
-    assert NPM_OLD_ROTATION in result.notifying_warnings[0]
-    assert NPM_NEW_ROTATION in result.notifying_warnings[0]
+    assert NPM_CANONICAL_ROTATION in result.notifying_warnings[0]
+    assert NPM_LATER_ROTATION in result.notifying_warnings[0]
     assert _reconstruct(_iter_entries(server)) == new_data
 
     restored = store.source(KEY, old_id)
@@ -2463,17 +2524,24 @@ def test_poisoned_completed_prune_inode_reuse_row_recovers(env):
     assert restored.path == NPM_OLD_ROTATION
     assert restored.digest == old_record.digest
     assert restored_provenance.complete is True
+    assert restored_provenance.complete_size == provenance.complete_size
     assert restored_provenance.coverage_conflict is False
     assert restored.absent is True
     assert restored.aliases == []
     assert store.prune_intent("prune-1").state == "done"
+    assert store.prune_intent("prune-unrelated").state == "done"
 
-    replacement = next(record for record in store.sources(KEY) if record.path == NPM_NEW_ROTATION)
+    replacement = next(
+        record for record in store.sources(KEY) if record.path == NPM_LATER_ROTATION
+    )
+    replacement_provenance = sources.SourceProvenance.parse(replacement.provenance)
     assert replacement.source_id != old_id
     assert replacement.acknowledged
     assert replacement.digest == hashlib.sha256(new_data).hexdigest()
+    assert replacement.decoded_offset == len(new_data)
     assert replacement.capture_id is None and replacement.blob_path is None
-    assert sources.SourceProvenance.parse(replacement.provenance).blob_sha256 is None
+    assert replacement_provenance.complete_size == len(new_data)
+    assert replacement_provenance.blob_sha256 is None
     assert {row["source_id"] for row in result.covered_files} == {replacement.source_id}
 
     with LokiServer() as repeated_server:
@@ -2482,17 +2550,27 @@ def test_poisoned_completed_prune_inode_reuse_row_recovers(env):
             files=[wire], sleep=lambda _s: None,
         )
     assert repeated.failed is False
+    assert repeated.bytes_archived == 0
     assert repeated.warnings == [] and repeated.notifying_warnings == []
     assert repeated_server.requests == []
     assert store.source(KEY, old_id).digest == old_record.digest
 
 
 @pytest.mark.parametrize(
-    ("proof_state", "proof_digest"),
-    [(None, None), ("pending", None), ("absent", None), ("done", "0" * 64)],
+    ("proof_state", "proof_digest", "proof_source_id"),
+    [
+        (None, None, None),
+        ("pending", None, None),
+        ("absent", None, None),
+        ("done", "0" * 64, None),
+        ("done", None, "unrelated-source-id"),
+    ],
 )
 def test_numeric_inode_reuse_without_completed_prune_proof_stays_blocked(
-    env, proof_state: Optional[str], proof_digest: Optional[str]
+    env,
+    proof_state: Optional[str],
+    proof_digest: Optional[str],
+    proof_source_id: Optional[str],
 ) -> None:
     """Only an exact terminal prune proof can turn a mismatch into a new source."""
     guest, _spool, executor, store = env
@@ -2510,7 +2588,11 @@ def test_numeric_inode_reuse_without_completed_prune_proof_stays_blocked(
     old_id = old_record.source_id
     if proof_state is not None:
         _record_terminal_prune(
-            store, old_record, state=proof_state, digest=proof_digest,
+            store,
+            old_record,
+            state=proof_state,
+            digest=proof_digest,
+            source_id=proof_source_id,
         )
     _reuse_inode(guest, NPM_OLD_ROTATION, NPM_NEW_ROTATION, new_data)
     wire = _wire(guest, NPM_NEW_ROTATION)

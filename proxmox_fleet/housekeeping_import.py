@@ -1131,6 +1131,37 @@ def _capsule_index(store: CheckpointStore, key: GuestKey) -> Dict[str, List[Prun
     return index
 
 
+@dataclass(frozen=True)
+class _CompletedCapsuleIndex:
+    """Guest-scoped ``done`` capsules keyed by the archived inode identity."""
+
+    by_identity: Mapping[Tuple[int, int], Sequence[PruneIntent]]
+    legacy_by_path: Mapping[str, Sequence[PruneIntent]]
+
+
+def _completed_capsule_index(store: CheckpointStore, key: GuestKey) -> _CompletedCapsuleIndex:
+    """Index terminal prune capsules without rescanning for every source row.
+
+    A completed-prune proof is scoped by the archived device/inode, not by the
+    row's current canonical path: production can freeze ``canonical_path`` at
+    the original capture name while the same identity is pruned later under a
+    rotation name.  Legacy capsules without a source id keep the strict
+    canonical-path lookup used before source ids were recorded.
+    """
+    by_identity: Dict[Tuple[int, int], List[PruneIntent]] = {}
+    legacy_by_path: Dict[str, List[PruneIntent]] = {}
+    for intent in store.prune_intents(key):
+        if intent.state != "done":
+            continue
+        by_identity.setdefault((intent.device, intent.inode), []).append(intent)
+        if intent.source_id is None:
+            legacy_by_path.setdefault(intent.path, []).append(intent)
+    return _CompletedCapsuleIndex(
+        by_identity=by_identity,
+        legacy_by_path=legacy_by_path,
+    )
+
+
 def _matching_identity_capsule(
     capsules: Sequence[PruneIntent],
     record: SourceRecord,
@@ -1274,20 +1305,74 @@ def _restore_reassigned_source(
         store.mark_source_absent(key, record.source_id)
 
 
+def _completed_prune_intent(
+    candidates: Sequence[PruneIntent],
+    record: SourceRecord,
+    provenance: sources.SourceProvenance,
+    wire: Dict[str, Any],
+    canonical: str,
+) -> Optional[PruneIntent]:
+    """The single done capsule that proves this exact archived identity.
+
+    Candidates are validated before any first-match selection so an unrelated
+    source's done capsule on the same inode, a pending/absent capsule, or a
+    stale canonical path cannot mask the row's own completed deletion proof.
+    The row's own source-id-matched proof is preferred over any legacy capsule;
+    a legacy capsule with no source id is accepted only at the exact canonical
+    path when no source-id match exists.
+    """
+
+    def qualifies(intent: PruneIntent, *, legacy: bool) -> bool:
+        if intent.state != "done":
+            return False
+        if legacy:
+            if intent.source_id is not None or intent.path != canonical:
+                return False
+        elif intent.source_id != record.source_id:
+            return False
+        if not sources.same_logical_source(
+            record.profile, record.log_kind, canonical, record.path
+        ):
+            return False
+        if not sources.same_logical_source(
+            record.profile, record.log_kind, canonical, intent.path
+        ):
+            return False
+        if not sources.same_logical_source(
+            record.profile, record.log_kind, canonical, wire["path"]
+        ):
+            return False
+        if not sources.same_logical_source(
+            record.profile, record.log_kind, intent.path, wire["path"]
+        ):
+            return False
+        return _matching_identity_capsule((intent,), record, provenance) is not None
+
+    for intent in candidates:
+        if qualifies(intent, legacy=False):
+            return intent
+    for intent in candidates:
+        if qualifies(intent, legacy=True):
+            return intent
+    return None
+
+
 def _completed_prune_inode_reuse(
     record: SourceRecord,
     wire: Dict[str, Any],
-    capsules: Mapping[str, Sequence[PruneIntent]],
+    capsules: _CompletedCapsuleIndex,
 ) -> Optional[PruneIntent]:
     """A ``done`` capsule proving *wire* reuses a completed prune's inode.
 
     A terminal (``done``) prune intent records the exact archived identity that
-    was deleted: canonical path, device/inode, size, digest.  When the same
-    inode is observed again with different bytes (the file was deleted, so this
-    is a replacement, not an append) the archived row must stay terminal and the
-    replacement must start a new generation.  Pending/absent intents prove only
-    archived identity, never a completed deletion, so they never fork here; a
-    genuine prefix mismatch without this proof stays blocked.
+    was deleted: device/inode, size and digest, bound to one source id and
+    logical family.  Its path may legitimately differ from the row's frozen
+    canonical capture path because rotation renamed the file before pruning.
+    When the same inode is observed again with different bytes (the file was
+    deleted, so this is a replacement, not an append) the archived row must stay
+    terminal and the replacement must start a new generation.  Pending/absent
+    intents prove only archived identity, never a completed deletion, so they
+    never fork here; a genuine prefix mismatch without this proof stays blocked.
     """
     provenance = sources.SourceProvenance.parse(record.provenance)
     canonical = provenance.canonical_path or record.path
@@ -1299,13 +1384,18 @@ def _completed_prune_inode_reuse(
         return None
     if record.digest is None or not record.acknowledged or not provenance.complete:
         return None
-    intent = _matching_identity_capsule(capsules.get(canonical, ()), record, provenance)
-    if intent is None or intent.state != "done":
-        return None
-    if intent.source_id not in (None, record.source_id):
-        # A different row's capsule is not proof for this archived identity.
-        return None
-    if not sources.same_logical_source(record.profile, record.log_kind, intent.path, wire["path"]):
+    candidates: List[PruneIntent] = []
+    seen: Set[str] = set()
+    for candidate in (
+        *capsules.by_identity.get((record.device, record.inode), ()),
+        *capsules.legacy_by_path.get(canonical, ()),
+    ):
+        if candidate.intent_id in seen:
+            continue
+        seen.add(candidate.intent_id)
+        candidates.append(candidate)
+    intent = _completed_prune_intent(candidates, record, provenance, wire, canonical)
+    if intent is None:
         return None
     if (
         wire["path"] == intent.path
@@ -1529,7 +1619,7 @@ def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[
     existing_ids = [record.source_id for record in records]
     by_id = {record.source_id: record for record in records}
     current_paths = {wire["path"]: (wire["device"], wire["inode"]) for wire in wires}
-    capsules: Optional[Dict[str, List[PruneIntent]]] = None
+    completed_capsules: Optional[_CompletedCapsuleIndex] = None
     plans: List[_FilePlan] = []
     consumed: Set[str] = set()
     for wire in wires:
@@ -1579,9 +1669,9 @@ def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[
                 or wire["compression"] != record.compression
             )
             if identity_drifted:
-                if capsules is None:
-                    capsules = _capsule_index(store, key)
-                reuse_intent = _completed_prune_inode_reuse(record, wire, capsules)
+                if completed_capsules is None:
+                    completed_capsules = _completed_capsule_index(store, key)
+                reuse_intent = _completed_prune_inode_reuse(record, wire, completed_capsules)
         if reuse_intent is not None:
             # A replacement never inherits the archived generation's capture.
             blob = None
