@@ -425,7 +425,40 @@ def test_snapshot_failure_warns_continues():
     assert outcome.record is not None
     assert outcome.record.status == "UPDATED"
     assert len(outcome.warnings) == 1
-    assert "snapshot failed" in outcome.warnings[0].warning
+    warning = outcome.warnings[0]
+    assert "snapshot failed" in warning.warning
+    # Stable machine host stays node/vm-vmid; the briefing gets the hostname.
+    assert warning.host == "pve-01/vm-200"
+    assert warning.guest is not None
+    assert (warning.guest.node, warning.guest.guest_id, warning.guest.name) == (
+        "pve-01", "200", "my-vm",
+    )
+
+
+def test_alloy_warning_carries_guest_identity(monkeypatch):
+    """The legacy host here is the inventory name; naming moves to metadata."""
+    alloy_mod = importlib.import_module("proxmox_fleet.alloy")
+    desired = alloy_mod.DesiredAlloyConfig(content="config\n", sha256="hash")
+    monkeypatch.setattr(
+        alloy_mod,
+        "reconcile_alloy",
+        lambda *args, **kwargs: alloy_mod.AlloyResult(
+            status="Drifted", warning="Alloy drift detected"
+        ),
+    )
+
+    outcome = run_vm_update(
+        "pve-01", "200", "my-vm", _vm_ex(), _node_ex(), _settings(),
+        api_host="1.2.3.4", alloy_config=desired, alloy_only=True,
+    )
+
+    assert outcome.warnings
+    warning = outcome.warnings[0]
+    assert warning.host == "my-vm"  # stable legacy identity is unchanged
+    assert warning.guest is not None
+    assert (warning.guest.node, warning.guest.guest_id, warning.guest.name) == (
+        "pve-01", "200", "my-vm",
+    )
 
 
 def test_rescue_rollback_on_update_failure():

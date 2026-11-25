@@ -20,7 +20,12 @@ from proxmox_fleet.log_plugins import LogCatalogue, community_script_identity
 from proxmox_fleet.lxc_parse import parse_pct_config, parse_pct_status
 from proxmox_fleet.models.log_plugins import GuestLogOverride
 from proxmox_fleet.models.settings import GlobalSettings
-from proxmox_fleet.models.state import HousekeepingSummary, LxcRecord, WarningEntry
+from proxmox_fleet.models.state import (
+    HousekeepingSummary,
+    LxcRecord,
+    WarningEntry,
+    WarningGuest,
+)
 
 
 def _deferred_outcome(node: str, lxc_id: str) -> LxcFlowOutcome:
@@ -44,6 +49,9 @@ def _deferred_outcome(node: str, lxc_id: str) -> LxcFlowOutcome:
                     "this guest was inspected"
                 ),
                 notifying=False,
+                # The budget expired before introspection, so the hostname is
+                # unknown; the renderer still shows the stable node/id.
+                guest=WarningGuest(node=node, guest_id=lxc_id),
             )
         ],
         # No policy ran: do not let a budget-only outcome reset the
@@ -134,12 +142,14 @@ def run_lxc_housekeeping(
         monotonic=monotonic,
     )
     outcome = LxcFlowOutcome(changed=result.changed, failed=result.failed, housekeeping_attempted=True)
+    notifying_messages = set(result.notifying_warnings)
     for message in result.warnings:
         outcome.warnings.append(WarningEntry(
             host=f"{node}/{lxc_id}",
             task="Housekeeping",
             warning=message,
-            notifying=result.failed,
+            notifying=bool(result.failed or message in notifying_messages),
+            guest=WarningGuest(node=node, guest_id=lxc_id, name=name),
         ))
     if result.summary is not None:
         outcome.record = LxcRecord(

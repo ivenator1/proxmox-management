@@ -217,6 +217,25 @@ class DiskUsageInsight(BaseModel):
         return DiskUsageInsight.model_validate({**self.model_dump(), "detail": detail})
 
 
+class WarningGuest(BaseModel):
+    """Optional display identity for a warning raised against one LXC/VM guest.
+
+    ``WarningEntry.host`` remains the stable machine address used by state and
+    history (``node/id`` for LXC, ``node/vm-vmid`` or the VM inventory name for
+    VMs). This record only lets the briefing render ``node/id (hostname)`` for
+    warnings whose guest produced no reportable record — idle/suppressed LXC
+    outcomes, dry runs, or per-guest diagnostics. It is display-only: the
+    renderer sanitizes and bounds these values, and they are never used for
+    identity matching.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    node: str
+    guest_id: str
+    name: str = ""
+
+
 class WarningEntry(BaseModel):
     model_config = ConfigDict(extra="allow")
     host: str
@@ -226,6 +245,11 @@ class WarningEntry(BaseModel):
     # Structured disk-usage enrichment for the existing lack-of-space warning.
     # Omitted entirely when None so legacy records keep their exact byte shape.
     disk_usage: Optional[DiskUsageInsight] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Guest display identity for warnings raised by an LXC/VM flow. Omitted
+    # entirely when None so host-level/legacy warnings stay byte-identical.
+    guest: Optional[WarningGuest] = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

@@ -50,6 +50,7 @@ from proxmox_fleet.models.state import (
     HousekeepingSummary,
     LxcRecord,
     WarningEntry,
+    WarningGuest,
 )
 from proxmox_fleet.status import (
     lxc_app_did_update,
@@ -63,6 +64,32 @@ from proxmox_fleet.status import (
 
 def _vprint(node: str, lxc_id: str, name: str, msg: str) -> None:
     print(f"  [{node}/{lxc_id} {name}] {msg}")
+
+
+def _guest_warning(
+    node: str,
+    lxc_id: str,
+    name: str,
+    *,
+    task: str,
+    warning: str,
+    notifying: Optional[bool] = None,
+    disk_usage: Optional[DiskUsageInsight] = None,
+) -> WarningEntry:
+    """Build a container warning carrying its display identity.
+
+    ``host`` keeps the stable historical ``node/id`` identity; ``guest`` is the
+    optional display metadata that lets the briefing name idle/suppressed
+    guests too (their ``LxcRecord`` is intentionally absent).
+    """
+    return WarningEntry(
+        host=f"{node}/{lxc_id}",
+        task=task,
+        warning=warning,
+        notifying=notifying,
+        disk_usage=disk_usage,
+        guest=WarningGuest(node=node, guest_id=lxc_id, name=name),
+    )
 
 
 class HealthCheckError(RuntimeError):
@@ -463,8 +490,8 @@ def run_lxc_update(
         alloy_status = result.status
         alloy_changed = result.changed
         if result.warning:
-            outcome.warnings.append(WarningEntry(
-                host=f"{node}/{lxc_id}",
+            outcome.warnings.append(_guest_warning(
+                node, lxc_id, name,
                 task="Alloy compliance",
                 warning=result.warning,
                 notifying=True,
@@ -485,12 +512,13 @@ def run_lxc_update(
         nonlocal alloy_config, housekeeping_changed, housekeeping_summary
         housekeeping_changed = hk.changed
         housekeeping_summary = hk.summary
+        notifying_messages = set(hk.notifying_warnings)
         for message in hk.warnings:
-            outcome.warnings.append(WarningEntry(
-                host=f"{node}/{lxc_id}",
+            outcome.warnings.append(_guest_warning(
+                node, lxc_id, name,
                 task="Housekeeping",
                 warning=message,
-                notifying=hk.failed,
+                notifying=bool(hk.failed or message in notifying_messages),
             ))
         # A failed/unverified selection never falls back to the journal-only
         # base: leave the guest's installed Alloy config untouched. Only a
@@ -518,8 +546,8 @@ def run_lxc_update(
             # Production fails fast before workers when the catalogue cannot be
             # loaded; a direct caller without one must not run a partial policy
             # or rewrite managed sources from the base.
-            outcome.warnings.append(WarningEntry(
-                host=f"{node}/{lxc_id}",
+            outcome.warnings.append(_guest_warning(
+                node, lxc_id, name,
                 task="Housekeeping",
                 warning="log catalogue unavailable; housekeeping and Alloy "
                         "reconciliation skipped",
@@ -543,8 +571,8 @@ def run_lxc_update(
                     dry_run=dry_run,
                 )
             except Exception as exc:  # noqa: BLE001 - maintenance must never abort an update
-                outcome.warnings.append(WarningEntry(
-                    host=f"{node}/{lxc_id}",
+                outcome.warnings.append(_guest_warning(
+                    node, lxc_id, name,
                     task="Housekeeping",
                     warning=f"housekeeping unavailable ({type(exc).__name__})",
                     notifying=True,
@@ -554,8 +582,8 @@ def run_lxc_update(
                 _fold_housekeeping(hk)
     elif not alloy_only and alloy_config is not None:
         if catalogue is None:
-            outcome.warnings.append(WarningEntry(
-                host=f"{node}/{lxc_id}",
+            outcome.warnings.append(_guest_warning(
+                node, lxc_id, name,
                 task="Housekeeping",
                 warning="log catalogue unavailable; Alloy configuration left unchanged",
                 notifying=True,
@@ -579,8 +607,8 @@ def run_lxc_update(
                     allow_install=False,
                 )
             except Exception as exc:  # noqa: BLE001 - maintenance must never abort an update
-                outcome.warnings.append(WarningEntry(
-                    host=f"{node}/{lxc_id}",
+                outcome.warnings.append(_guest_warning(
+                    node, lxc_id, name,
                     task="Housekeeping",
                     warning=f"housekeeping unavailable ({type(exc).__name__})",
                     notifying=True,
@@ -620,15 +648,17 @@ def run_lxc_update(
             except Exception:  # noqa: BLE001 - keep the plain warning
                 disk_insight = None
         if disk_insight is not None:
-            outcome.warnings.append(WarningEntry(
-                host=f"{node}/{lxc_id}",
+            outcome.warnings.append(_guest_warning(
+                node, lxc_id, name,
                 task="disk space",
                 warning=disk_text,
                 disk_usage=disk_insight,
             ))
         else:
-            outcome.warnings.append(WarningEntry(
-                host=f"{node}/{lxc_id}", task="disk space", warning=disk_text
+            outcome.warnings.append(_guest_warning(
+                node, lxc_id, name,
+                task="disk space",
+                warning=disk_text,
             ))
 
     api_params: Dict[str, Any] = {
@@ -644,8 +674,8 @@ def run_lxc_update(
         # before pct_start); a running guest is only probed/reconciled.
         if alloy_only:
             if alloy_config is not None and catalogue is None:
-                outcome.warnings.append(WarningEntry(
-                    host=f"{node}/{lxc_id}",
+                outcome.warnings.append(_guest_warning(
+                    node, lxc_id, name,
                     task="Alloy logging",
                     warning="log catalogue unavailable; Alloy configuration left unchanged",
                     notifying=True,
@@ -676,8 +706,8 @@ def run_lxc_update(
                 # preparation: there is no package/OS work to report instead.
                 outcome.failed = prepared.failed
                 for message in prepared.warnings:
-                    outcome.warnings.append(WarningEntry(
-                        host=f"{node}/{lxc_id}",
+                    outcome.warnings.append(_guest_warning(
+                        node, lxc_id, name,
                         task="Alloy logging",
                         warning=message,
                         notifying=True,
@@ -732,8 +762,11 @@ def run_lxc_update(
         if ct_script_name and not app_excluded:
             os_msg = os_mismatch_warning(introspect_res.facts, ct_info, ct_script_name)
             if os_msg:
-                outcome.warnings.append(
-                    WarningEntry(host=f"{node}/{lxc_id}", task="container OS", warning=os_msg))
+                outcome.warnings.append(_guest_warning(
+                    node, lxc_id, name,
+                    task="container OS",
+                    warning=os_msg,
+                ))
 
         # ------------------------------------------------------------------
         # Dry-check — version compare only, no mutations
@@ -793,8 +826,9 @@ def run_lxc_update(
             if settings.lxc_verbose:
                 _vprint(node, lxc_id, name, f"snapshot={'taken' if snap_taken else 'FAILED'}")
             if not snap_taken:
-                outcome.warnings.append(WarningEntry(
-                    host=f"{node}/{lxc_id}", task="Create snapshot",
+                outcome.warnings.append(_guest_warning(
+                    node, lxc_id, name,
+                    task="Create snapshot",
                     warning=snapshot_failure_warning(snap_res),
                 ))
                 snapshot_failed = True

@@ -238,10 +238,36 @@ def test_compliant_guest_produces_no_record(history, guest):
     assert out.failed is False
     # No community-script identity: the already-installed base journal config
     # is enforced and the sanitized application-coverage finding is reported.
-    assert any("unsupported" in w.warning for w in out.warnings)
+    coverage = next(w for w in out.warnings if "unsupported" in w.warning)
+    assert coverage.guest is not None
+    assert (coverage.guest.node, coverage.guest.guest_id, coverage.guest.name) == (
+        NODE, LXC, "npm",
+    )
     assert all(not w.notifying for w in out.warnings)
     # Idle maintenance still ran: absence of a record must not hide recovery.
     assert out.housekeeping_attempted is True
+
+
+def test_typed_notifying_warning_alerts_without_claiming_failure(history, guest, monkeypatch):
+    """A successful recovery warning notifies once; ordinary diagnostics stay quiet."""
+    from proxmox_fleet.housekeeping import HousekeepingResult
+
+    result = HousekeepingResult(
+        warnings=[
+            "recovered a completed prune after inode reuse",
+            "ordinary successful diagnostic",
+        ],
+        failed=False,
+        notifying_warnings=["recovered a completed prune after inode reuse"],
+    )
+    monkeypatch.setattr(flow, "run_housekeeping", lambda *args, **kwargs: result)
+
+    out = _run(guest, _settings(history), _base("http://127.0.0.1:9"))
+
+    by_message = {entry.warning: entry for entry in out.warnings}
+    assert out.failed is False
+    assert by_message["recovered a completed prune after inode reuse"].notifying is True
+    assert by_message["ordinary successful diagnostic"].notifying is False
 
 
 def test_unsupported_identity_housekeeping_enforces_base_journal_config(history, guest):
@@ -312,6 +338,13 @@ def test_expired_deadline_reports_pending_without_introspecting(history, guest):
     assert len(out.warnings) == 1
     assert out.warnings[0].notifying is False
     assert "deferred" in out.warnings[0].warning
+    # The deadline expired before introspection, so node/id is all we know.
+    assert out.warnings[0].guest is not None
+    assert (
+        out.warnings[0].guest.node,
+        out.warnings[0].guest.guest_id,
+        out.warnings[0].guest.name,
+    ) == (NODE, LXC, "")
     assert not (history / "housekeeping.sqlite3").exists()
 
 

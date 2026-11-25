@@ -15,6 +15,7 @@ from proxmox_fleet.models.state import (
     RemoteRecord,
     VmRecord,
     WarningEntry,
+    WarningGuest,
 )
 
 
@@ -53,6 +54,51 @@ def test_warning_notification_marker_is_optional():
     alloy = WarningEntry(host="h", task="Alloy compliance", warning="drift", notifying=True)
     assert "notifying" not in old.model_dump()
     assert alloy.model_dump()["notifying"] is True
+
+
+def test_warning_guest_metadata_is_optional_and_roundtrips(tmp_path):
+    legacy = WarningEntry(host="h", task="t", warning="w")
+    assert "guest" not in legacy.model_dump()
+    assert "guest" not in legacy.model_dump(exclude_none=True)
+
+    warning = WarningEntry(
+        host="pve-01/135",
+        task="disk space",
+        warning="rootfs 77% full",
+        guest=WarningGuest(node="pve-01", guest_id="135", name="homepage"),
+    )
+    assert warning.model_dump()["guest"] == {
+        "node": "pve-01",
+        "guest_id": "135",
+        "name": "homepage",
+    }
+    # The stable host identity is unchanged by display metadata.
+    assert warning.host == "pve-01/135"
+
+    state = FleetState(warnings=[warning])
+    path = tmp_path / "state.json"
+    state.dump(path)
+    loaded = FleetState.load(path).warnings[0]
+    assert loaded.guest is not None
+    assert (loaded.guest.node, loaded.guest.guest_id, loaded.guest.name) == (
+        "pve-01",
+        "135",
+        "homepage",
+    )
+    # A deferred guest is not introspected, so the hostname is unknown; the
+    # empty name is still explicit in the typed record.
+    deferred = WarningEntry(
+        host="pve-01/136",
+        task="Housekeeping",
+        warning="deferred",
+        guest=WarningGuest(node="pve-01", guest_id="136"),
+    )
+    assert deferred.model_dump()["guest"] == {
+        "node": "pve-01",
+        "guest_id": "136",
+        "name": "",
+    }
+    assert deferred.guest is not None and deferred.guest.name == ""
 
 
 def test_packages_present_when_set():

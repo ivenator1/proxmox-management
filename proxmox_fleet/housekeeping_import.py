@@ -90,6 +90,8 @@ JOB_LABEL = "lxc-file"
 _TASK_REASSIGNED_CODE = "task-identity-reassigned"
 #: Typed failure code for an initial row that contradicts its released capture.
 _RELEASED_CAPTURE_MISMATCH_CODE = "released-capture-mismatch"
+#: Stable diagnostic code for a replacement file on a completed prune's inode.
+_COMPLETED_PRUNE_INODE_REUSE_CODE = "completed-prune-inode-reuse"
 _APP_BY_PROFILE = {"npm": "nginxproxymanager", "pbs": "proxmox-backup"}
 _VALID_COMPRESSION = ("plain", "gzip", "zstd")
 _VALID_PROFILE = ("npm", "pbs")
@@ -119,13 +121,20 @@ _WIRE_REQUIRED: Tuple[Tuple[str, type], ...] = (
 
 @dataclass
 class ImportResult:
-    """Outcome of one acknowledged-import run for a single guest."""
+    """Outcome of one acknowledged-import run for a single guest.
+
+    ``notifying_warnings`` repeats successful-run diagnostics (currently the
+    completed-prune inode-reuse recovery) that are also present verbatim in
+    ``warnings``; callers use exact membership to deliver them without turning
+    the run into a failure.
+    """
 
     bytes_archived: int = 0
     pending: bool = False
     failed: bool = False
     warnings: List[str] = field(default_factory=list)
     covered_files: List[Dict[str, Any]] = field(default_factory=list)
+    notifying_warnings: List[str] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -723,6 +732,7 @@ class _ImportState:
     deadline: Optional[float] = None
     monotonic: Callable[[], float] = time.monotonic
     warnings: List[str] = field(default_factory=list)
+    notifying_warnings: List[str] = field(default_factory=list)
     bytes_archived: int = 0
     body_bytes: int = 0
     pending: bool = False
@@ -908,6 +918,7 @@ def _build_plan(
     existing_ids: Sequence[str],
     base_id: str,
     current_paths: Mapping[str, Tuple[int, int]],
+    fresh_generation: int = 1,
 ) -> _FilePlan:
     reference = wire or manifest_wire
     assert reference is not None
@@ -931,7 +942,7 @@ def _build_plan(
         fresh_manifest_source = record is None
         if fresh_manifest_source:
             source_id = base_id
-            generation = 1
+            generation = max(int(fresh_generation), 1)
         else:
             source_id, generation = sources.next_generation(existing_ids, base_id)
         # A fresh generation of an *existing* source must never inherit the
@@ -1213,20 +1224,25 @@ def _restore_reassigned_source(
     intent: PruneIntent,
     *,
     deleted: bool,
+    drop_alias_paths: Sequence[str] = (),
 ) -> None:
     """Return one reassigned row to its canonical frozen/ACK identity.
 
     ``deleted`` is the deletion-completion proof (a ``done`` capsule): only then
     is the reclaimed file re-tombstoned.  A pending capsule restores the archived
-    identity without asserting, or implying, any deletion.
+    identity without asserting, or implying, any deletion.  ``drop_alias_paths``
+    removes lookup aliases that now belong to the independently archived
+    replacement, so the historical row cannot shadow it later.
     """
     restored = provenance.with_verification(
         verified_raw_size=provenance.verified_raw_size, conflict=False
     ).as_dict()
+    dropped = set(drop_alias_paths)
     kept_aliases = [
         alias
         for alias in (record.aliases or [])
         if isinstance(alias, dict)
+        and str(alias.get("path", "")) not in dropped
         and sources.same_logical_source(record.profile, record.log_kind, intent.path, str(alias.get("path", "")))
     ]
     identity = SourceIdentity(
@@ -1256,6 +1272,49 @@ def _restore_reassigned_source(
     )
     if deleted:
         store.mark_source_absent(key, record.source_id)
+
+
+def _completed_prune_inode_reuse(
+    record: SourceRecord,
+    wire: Dict[str, Any],
+    capsules: Mapping[str, Sequence[PruneIntent]],
+) -> Optional[PruneIntent]:
+    """A ``done`` capsule proving *wire* reuses a completed prune's inode.
+
+    A terminal (``done``) prune intent records the exact archived identity that
+    was deleted: canonical path, device/inode, size, digest.  When the same
+    inode is observed again with different bytes (the file was deleted, so this
+    is a replacement, not an append) the archived row must stay terminal and the
+    replacement must start a new generation.  Pending/absent intents prove only
+    archived identity, never a completed deletion, so they never fork here; a
+    genuine prefix mismatch without this proof stays blocked.
+    """
+    provenance = sources.SourceProvenance.parse(record.provenance)
+    canonical = provenance.canonical_path or record.path
+    if not canonical:
+        return None
+    if not sources.same_logical_source(record.profile, record.log_kind, canonical, wire["path"]):
+        return None
+    if (record.device, record.inode) != (wire["device"], wire["inode"]):
+        return None
+    if record.digest is None or not record.acknowledged or not provenance.complete:
+        return None
+    intent = _matching_identity_capsule(capsules.get(canonical, ()), record, provenance)
+    if intent is None or intent.state != "done":
+        return None
+    if intent.source_id not in (None, record.source_id):
+        # A different row's capsule is not proof for this archived identity.
+        return None
+    if not sources.same_logical_source(record.profile, record.log_kind, intent.path, wire["path"]):
+        return None
+    if (
+        wire["path"] == intent.path
+        and wire["size"] == intent.size
+        and wire["mtime_ns"] == intent.mtime_ns
+    ):
+        # Still exactly the archived identity: no replacement is proven.
+        return None
+    return intent
 
 
 def _exact_released_initial_proof(
@@ -1470,6 +1529,7 @@ def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[
     existing_ids = [record.source_id for record in records]
     by_id = {record.source_id: record for record in records}
     current_paths = {wire["path"]: (wire["device"], wire["inode"]) for wire in wires}
+    capsules: Optional[Dict[str, List[PruneIntent]]] = None
     plans: List[_FilePlan] = []
     consumed: Set[str] = set()
     for wire in wires:
@@ -1506,8 +1566,31 @@ def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[
                 blob = captured
         if blob is None and record is not None and record.capture_id and record.blob_path:
             blob = store.captured_blob(key, record.capture_id, record.blob_path)
+        reuse_intent: Optional[PruneIntent] = None
+        if record is not None:
+            provenance = sources.SourceProvenance.parse(record.provenance)
+            canonical = provenance.canonical_path or record.path
+            identity_drifted = (
+                provenance.coverage_conflict
+                or record.path != canonical
+                or wire["path"] != canonical
+                or wire["size"] != record.size
+                or wire["mtime_ns"] != record.mtime_ns
+                or wire["compression"] != record.compression
+            )
+            if identity_drifted:
+                if capsules is None:
+                    capsules = _capsule_index(store, key)
+                reuse_intent = _completed_prune_inode_reuse(record, wire, capsules)
+        if reuse_intent is not None:
+            # A replacement never inherits the archived generation's capture.
+            blob = None
         manifest_wire = manifest_wire_by_source.get(base_id)
-        same_generation = record is not None and sources.same_generation(record, wire, current_paths)
+        same_generation = (
+            record is not None
+            and reuse_intent is None
+            and sources.same_generation(record, wire, current_paths)
+        )
         # A frozen manifest identity (rename or first capture) is always planned;
         # otherwise a live/current tail that is not part of the frozen initial
         # manifest is left to the live Alloy reader.  A released capture is a
@@ -1527,6 +1610,50 @@ def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[
             # already owned by the live Alloy reader and is archived once
             # rotation renames it or it leaves the current-name set.
             continue
+        fresh_generation = 1
+        forked_replacement = False
+        if record is not None and reuse_intent is not None:
+            assert reuse_intent.state == "done"
+            provenance = sources.SourceProvenance.parse(record.provenance)
+            canonical = provenance.canonical_path or record.path
+            retained_id = record.source_id
+            _restore_reassigned_source(
+                store,
+                key,
+                record,
+                provenance,
+                reuse_intent,
+                deleted=True,
+                drop_alias_paths=(wire["path"],),
+            )
+            for identity, indexed in list(by_inode.items()):
+                if indexed.source_id == retained_id:
+                    del by_inode[identity]
+            for path, indexed in list(by_path.items()):
+                if indexed.source_id == retained_id:
+                    del by_path[path]
+            by_id.pop(retained_id, None)
+            new_base = base_source_id(wire["profile"], wire["log_kind"], wire["path"])
+            fresh_generation = provenance.generation + 1
+            if new_base in existing_ids:
+                new_base, suffix_generation = sources.next_generation(existing_ids, new_base)
+                fresh_generation = max(fresh_generation, suffix_generation)
+            existing_ids.append(new_base)
+            message = (
+                f"housekeeping import: recovered completed-prune inode reuse "
+                f"({_COMPLETED_PRUNE_INODE_REUSE_CODE}): source {retained_id[:12]} at "
+                f"{_bounded(canonical)} was pruned while inode {wire['inode']} was reused by "
+                f"{_bounded(wire['path'])}; the historical archive is retained terminal and the "
+                f"replacement is imported as {new_base[:12]} as a fresh generation without "
+                "inherited acknowledgement, digest, capture or blob"
+            )
+            state.warnings.append(message)
+            state.notifying_warnings.append(message)
+            record = None
+            blob = None
+            manifest_wire = None
+            base_id = new_base
+            forked_replacement = True
         plan = _build_plan(
             store,
             key,
@@ -1537,9 +1664,10 @@ def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[
             existing_ids=existing_ids,
             base_id=base_id,
             current_paths=current_paths,
+            fresh_generation=fresh_generation,
         )
         consumed.add(plan.source_id)
-        if record is None and base_id not in by_id:
+        if record is None and not forked_replacement and base_id not in by_id:
             plan.lineage_predecessor = sources.lineage_predecessor(records, wire)
         plans.append(plan)
 
@@ -1632,11 +1760,22 @@ def _prepare_live_input(executor: Executor, state: _ImportState, plan: _FilePlan
         # Bounded source id + typed code: enough to find the failing row without
         # exposing any shell, credential or log content.
         code = _bounded(getattr(exc, "code", None) or type(exc).__name__)
+        detail = (
+            f"the acknowledged {plan.verify_raw_size}-byte prefix no longer matches"
+            if code == "conflict" and plan.verify_raw_size
+            else "the acknowledged prefix could not be re-read completely"
+        )
+        provenance = sources.SourceProvenance.parse(record.provenance)
+        canonical = provenance.canonical_path or record.path
+        location = _bounded(plan.identity.path)
+        if canonical and canonical != plan.identity.path:
+            location += f" (archived identity {_bounded(canonical)})"
         state.failed = True
         state.stopped = True
         state.warnings.append(
-            f"housekeeping import: source {plan.source_id[:12]} prefix verification failed "
-            f"({code}); retained without deletion"
+            f"housekeeping import: source {plan.source_id[:12]} at {location} "
+            f"prefix verification failed ({code}): {detail}; "
+            "retained without deletion and blocked pending re-probe"
         )
         return False
 
@@ -1863,9 +2002,10 @@ def _import_source(
         # without leaking any log content.
         state.failed = True
         state.warnings.append(
-            "housekeeping import: source "
-            f"{plan.source_id[:12]} conflict, re-probe needed "
-            f"({_bounded(getattr(exc, 'code', 'error'))})"
+            f"housekeeping import: source {plan.source_id[:12]} at "
+            f"{_bounded(plan.identity.path)} conflict, re-probe needed "
+            f"({_bounded(getattr(exc, 'code', 'error'))}); "
+            "retained without deletion"
         )
         return
     except (HousekeepingStreamError, OSError) as exc:
@@ -2051,6 +2191,7 @@ def _state_result(state: _ImportState) -> ImportResult:
         pending=state.pending,
         failed=state.failed,
         warnings=state.warnings,
+        notifying_warnings=state.notifying_warnings,
         covered_files=state.covered,
     )
 
@@ -2090,6 +2231,7 @@ def _flush_existing_pending(state: _ImportState, executor: Executor) -> Optional
             pending=True,
             failed=True,
             warnings=state.warnings,
+            notifying_warnings=state.notifying_warnings,
             covered_files=state.covered,
         )
     state.failed = True

@@ -11,9 +11,16 @@ and asserts they are identical.
 trailing newlines the template emits). ``prepare_body()`` applies the driver's
 ``| trim | truncate(4000, False, '\\n...')`` post-processing — the string actually
 handed to the notifier embed and recorded in the run history.
+
+Warning lines extend that legacy shape only when guest display metadata (or a
+single unambiguous current guest record for a legacy warning host) is available:
+they render ``node/id (hostname)``. Hosts that cannot be resolved remain exactly
+the historical bytes.
 """
 
 from __future__ import annotations
+
+from typing import Optional
 
 from proxmox_fleet.models.state import (
     DiskUsageEntry,
@@ -35,6 +42,10 @@ _DISK_USAGE_MAX_ENTRIES = 3
 _DISK_DISPLAY_PATH_LIMIT = 80
 _DISK_DETAIL_DISPLAY_LIMIT = 120
 _DISK_PRIORITY_BLOCK_LIMIT = 1600
+# Guest names are guest-supplied display text; keep one warning label compact
+# so a long hostname can never crowd the disk priority block or Discord body.
+_WARNING_GUEST_NAME_LIMIT = 64
+_WARNING_GUEST_ADDRESS_LIMIT = 96
 
 
 def human_bytes(value: int) -> str:
@@ -81,6 +92,85 @@ def _format_share_percent(value: float) -> str:
     if rounded == int(rounded):
         return f"{int(rounded)}%"
     return f"{rounded:.1f}%"
+
+
+def _warning_guest_label(node: str, guest_id: str, name: str) -> Optional[str]:
+    """Render ``node/id (hostname)`` for one guest's warning label.
+
+    The address is the stable identity; the hostname is extra context for the
+    reader. ``guest_id`` is never repeated as the hostname, and the pieces are
+    sanitized/bounded because guest names are guest-supplied display text.
+    Returns None when the metadata cannot produce a usable address.
+    """
+    node_text = _bounded_display(node, _WARNING_GUEST_NAME_LIMIT)
+    id_text = _bounded_display(guest_id, _WARNING_GUEST_NAME_LIMIT)
+    if not node_text or not id_text:
+        return None
+    address = _bounded_display(
+        f"{node_text}/{id_text}", _WARNING_GUEST_ADDRESS_LIMIT
+    )
+    display_name = _bounded_display(name, _WARNING_GUEST_NAME_LIMIT)
+    if not display_name or display_name in (id_text, address):
+        return address
+    return f"{address} ({display_name})"
+
+
+def _resolve_legacy_warning_label(state: FleetState, host: str) -> Optional[str]:
+    """Resolve a pre-metadata warning host from this run's guest records.
+
+    Only exact, unique identities resolve. A bare id is never matched (VMIDs
+    are not fleet-unique), and two candidate guests for one host — the same
+    vmid in another cluster or an LXC/VM sharing an id on one node — leave the
+    warning host unchanged. VM warnings historically used the inventory
+    hostname as ``host``; that legacy form resolves only when the name is a
+    non-numeric, unambiguous VM name that is not also a node/remote host.
+    """
+    labels: set[tuple[str, str, str]] = set()
+    for lx in state.lxc:
+        if host in (f"{lx.node}/{lx.id}", f"{lx.node}/lxc-{lx.id}"):
+            labels.add((lx.node, lx.id, lx.name))
+    for vm in state.vm:
+        # VM warnings have always used either the inventory name (Alloy) or
+        # ``node/vm-<vmid>`` (snapshot), never the bare LXC-style node/id —
+        # which must stay reserved for containers so an idle container's
+        # warning is never attributed to a VM that shares its vmid.
+        if host == f"{vm.node}/vm-{vm.vmid}":
+            labels.add((vm.node, vm.vmid, vm.name))
+    if labels:
+        if len(labels) != 1:
+            return None
+        node, guest_id, name = next(iter(labels))
+        return _warning_guest_label(node, guest_id, name)
+
+    if host.isdigit():
+        return None
+    non_guest_hosts = (
+        {record.node for record in state.node}
+        | {record.host for record in state.remote}
+        | {record.host for record in state.custom}
+    )
+    if host in non_guest_hosts or any(host == lx.name for lx in state.lxc):
+        return None
+    name_matches = {
+        (vm.node, vm.vmid, vm.name) for vm in state.vm if host == vm.name
+    }
+    if len(name_matches) != 1:
+        return None
+    node, guest_id, name = next(iter(name_matches))
+    return _warning_guest_label(node, guest_id, name)
+
+
+def _warning_host_label(state: FleetState, warning: WarningEntry) -> str:
+    """Display label for one warning: guest metadata, a unique legacy match,
+    or the warning's original host unchanged (historical bytes)."""
+    if warning.guest is not None:
+        label = _warning_guest_label(
+            warning.guest.node, warning.guest.guest_id, warning.guest.name
+        )
+        if label is not None:
+            return label
+    legacy = _resolve_legacy_warning_label(state, warning.host)
+    return legacy if legacy is not None else warning.host
 
 
 def _disk_entry_label(entry: DiskUsageEntry) -> str:
@@ -171,7 +261,7 @@ def _disk_priority_omitted_line(count: int) -> str:
     return f"\n- *{count} more disk {noun} in full history.*"
 
 
-def _render_disk_priority_block(warnings: list[WarningEntry]) -> str:
+def _render_disk_priority_block(state: FleetState, warnings: list[WarningEntry]) -> str:
     """Render the leading, bounded disk-space block for enriched warnings.
 
     The block is placed before node/error sections so a long error log cannot
@@ -185,7 +275,8 @@ def _render_disk_priority_block(warnings: list[WarningEntry]) -> str:
     used = len(header)
     total = len(warnings)
     for index, warning in enumerate(warnings):
-        line = f"\n- **{warning.host}** at `{warning.task}`: {warning.warning}"
+        label = _warning_host_label(state, warning)
+        line = f"\n- **{label}** at `{warning.task}`: {warning.warning}"
         remaining_after = total - (index + 1)
         reserve = len(_disk_priority_omitted_line(remaining_after)) if remaining_after else 0
         if used + len(line) + reserve > _DISK_PRIORITY_BLOCK_LIMIT:
@@ -315,12 +406,14 @@ def render_briefing(state: FleetState, *, manual_section: str = "") -> str:
     if generic_warnings:
         parts.append("\n\n**⚠️ Warnings**")
         for w in generic_warnings:
-            parts.append(f"\n- **{w.host}** at `{w.task}`: {w.warning}")
+            parts.append(
+                f"\n- **{_warning_host_label(state, w)}** at `{w.task}`: {w.warning}"
+            )
 
     # No trailing newline: the template's final source newline is stripped by
     # Jinja's keep_trailing_newline=False (and the driver applies `| trim` anyway).
     body = "".join(parts)
-    priority = _render_disk_priority_block(disk_warnings)
+    priority = _render_disk_priority_block(state, disk_warnings)
     if not priority:
         return body
     if not body:

@@ -156,6 +156,10 @@ class HousekeepingResult:
     warnings: List[str] = field(default_factory=list)
     failed: bool = False
     effective_alloy: Optional[DesiredAlloyConfig] = None
+    #: Successful-run diagnostics that must be delivered to notifiers.  Every
+    #: entry is also present verbatim in ``warnings``; flows map by exact
+    #: membership so ordinary successful maintenance diagnostics stay quiet.
+    notifying_warnings: List[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1687,6 +1691,10 @@ def run_housekeeping(
             files_pruned=pruned,
         )
         result.warnings = _dedup(result.warnings)
+        warning_set = set(result.warnings)
+        result.notifying_warnings = [
+            message for message in _dedup(result.notifying_warnings) if message in warning_set
+        ]
         return result
 
     if _expired():
@@ -1845,6 +1853,7 @@ def run_housekeeping(
                         archived += imported.bytes_archived
                         result.failed |= imported.failed
                         result.warnings.extend(imported.warnings)
+                        result.notifying_warnings.extend(imported.notifying_warnings)
                         pending = imported.pending
                         findings |= bool(imported.warnings or imported.pending)
                     initial = store.initial_manifest_state(key)
@@ -1910,6 +1919,10 @@ def run_housekeeping(
         result.warnings.append(f"Housekeeping stopped safely ({type(exc).__name__}); file logs retained")
 
     result.warnings = _dedup(result.warnings)
+    warning_set = set(result.warnings)
+    result.notifying_warnings = [
+        message for message in _dedup(result.notifying_warnings) if message in warning_set
+    ]
     result.changed |= archived > 0
     status: Optional[Literal["Configured", "Cleaned", "Backfill pending", "Blocked", "Audit"]] = None
     if result.failed:

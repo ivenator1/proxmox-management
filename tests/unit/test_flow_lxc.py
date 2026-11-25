@@ -1509,6 +1509,32 @@ def test_disk_threshold_is_configurable(monkeypatch):
     assert [w.task for w in out.warnings if w.task == "disk space"] == ["disk space"]
 
 
+def test_idle_lxc_warning_carries_guest_identity_without_a_record(monkeypatch):
+    """Idle records are suppressed, so the warning must carry the hostname."""
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    ex = ScriptedLxcExecutor(
+        introspect_facts={
+            **_INTROSPECT_NO_SCRIPT,
+            "df_stdout": DF_90_PERCENT,
+            "os_release_stdout": OS_RELEASE_TRIXIE,
+        },
+        lxc_os_result=_ok(stdout="", changed=False),
+    )
+    out = run_lxc_update(
+        "pve-01", "105", ex,
+        _settings(os_only_lxc_list=["105"]), api_host="192.168.1.10",
+    )
+
+    assert out.record is None  # idle LXC records stay intentionally suppressed
+    disk = next(w for w in out.warnings if w.task == "disk space")
+    # Stable machine identity is untouched; naming is display-only metadata.
+    assert disk.host == "pve-01/105"
+    assert disk.guest is not None
+    assert (disk.guest.node, disk.guest.guest_id, disk.guest.name) == (
+        "pve-01", "105", "sonarr",
+    )
+
+
 def test_os_mismatch_warning_fires_for_bookworm_on_a_trixie_script(monkeypatch):
     """CT 123's exact situation: debian 12 container, ct script targeting 13."""
     monkeypatch.setattr(time, "sleep", lambda s: None)

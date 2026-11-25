@@ -43,7 +43,13 @@ from proxmox_fleet import housekeeping_import as hi
 from proxmox_fleet import housekeeping_io as hio
 from proxmox_fleet import log_plugins as lp
 from proxmox_fleet.alloy import DesiredAlloyConfig
-from proxmox_fleet.housekeeping_checkpoint import CheckpointStore, GuestKey
+from proxmox_fleet.housekeeping_checkpoint import (
+    CheckpointStore,
+    GuestKey,
+    PruneIntent,
+    SourceIdentity,
+)
+from proxmox_fleet.housekeeping_sources import SourceProvenance
 from proxmox_fleet.housekeeping_io import REQUIRED_BINARIES
 from proxmox_fleet.models.log_plugins import GuestLogOverride
 from proxmox_fleet.models.settings import GlobalSettings
@@ -1528,6 +1534,125 @@ def test_pending_backfill_keeps_effective_config_and_archives_metrics(history: P
     assert result.effective_alloy is not None and "fleet_npm" in result.effective_alloy.content
     assert guest.prune_calls == []
     assert source.exists()
+
+
+def test_policy_recovers_completed_prune_inode_reuse_and_notifies(
+    history: Path, guest: Guest
+):
+    """A real policy run heals a completed-prune inode reuse and notifies once."""
+    key = GuestKey(CLUSTER, NODE, LXC)
+    old_path = "/data/logs/access.log.48"
+    new_path = "/data/logs/access.log.31"
+    old_data = b"archived rotation content\n"
+    new_data = b"replacement rotation content\nsecond line\n"
+    root = Path(guest.guest_root)
+    native_logrotate = root / hio.NPM_NATIVE_LOGROTATE.lstrip("/")
+    native_logrotate.parent.mkdir(parents=True, exist_ok=True)
+    native_logrotate.write_text(
+        "/data/logs/*.log {\n    daily\n    rotate 7\n}\n", encoding="utf-8"
+    )
+    old_file = root / old_path.lstrip("/")
+    old_file.write_bytes(old_data)
+    old_wire = _wire(root, old_path)
+    digest = hashlib.sha256(old_data).hexdigest()
+    old_id = hi.base_source_id("npm", "application", old_path) + ".g2.g2.g2"
+
+    checkpoint = history / "housekeeping.sqlite3"
+    with CheckpointStore.open(str(checkpoint)) as store:
+        capture_id = hi.capture_id_for(key)
+        store.begin_capture(key, capture_id, [], [])
+        store.finish_capture(key, capture_id, state="complete")
+        provenance = (
+            SourceProvenance.fresh(old_wire, None, generation=3)
+            .with_completion(
+                size=len(old_data),
+                raw_sha256=digest,
+                decoded_sha256=digest,
+                decoded_bytes=len(old_data),
+                frozen=False,
+            )
+            .with_verification(verified_raw_size=len(old_data), conflict=False)
+            .as_dict()
+        )
+        store.record_source(
+            key,
+            old_id,
+            SourceIdentity(**old_wire),
+            provenance=provenance,
+            digest=digest,
+            reset_progress=True,
+        )
+        store.mark_source_acknowledged(key, old_id)
+        intent = PruneIntent(
+            intent_id="policy-completed-prune",
+            key=key,
+            path=old_path,
+            quarantine_path="/var/tmp/fleet-housekeeping-quarantine/policy-completed-prune",
+            device=old_wire["device"],
+            inode=old_wire["inode"],
+            size=len(old_data),
+            mtime_ns=old_wire["mtime_ns"],
+            source_id=old_id,
+            digest=digest,
+            state="pending",
+        )
+        store.record_prune_intent(intent)
+        store.resolve_prune_intent(
+            intent.intent_id, "done", reclaimed_bytes=old_wire["allocated_bytes"]
+        )
+
+    # Recreate the next numeric rotation on the pruned file's exact inode.
+    new_file = root / new_path.lstrip("/")
+    os.link(old_file, new_file)
+    os.unlink(old_file)
+    new_file.write_bytes(new_data)
+    assert os.stat(new_file).st_ino == old_wire["inode"]
+    guest.profiles = ["npm"]
+    guest.files = [_wire(root, new_path)]
+
+    with LokiStub() as stub:
+        base = _base(stub.url)
+        settings = _settings(history, url=stub.url, housekeeping_enabled=True)
+        _compliant(guest, settings, base)
+        result = _run(guest, settings, base)
+
+        assert result.failed is False
+        assert len(result.notifying_warnings) == 1
+        recovery = result.notifying_warnings[0]
+        assert recovery in result.warnings
+        assert old_path in recovery and new_path in recovery
+        assert "completed-prune-inode-reuse" in recovery
+        assert result.summary is not None and result.summary.bytes_archived > 0
+        # The replacement's bytes reached Loki before any deletion decision.
+        assert any(new_path.encode() in body for _path, body, _headers in stub.pushes)
+        assert all(old_path.encode() not in body for _path, body, _headers in stub.pushes)
+        assert guest.prune_calls == []
+
+    with CheckpointStore.open(str(checkpoint)) as store:
+        restored = store.source(key, old_id)
+        assert restored is not None
+        assert restored.path == old_path
+        assert restored.digest == digest
+        assert restored.acknowledged
+        restored_provenance = SourceProvenance.parse(restored.provenance)
+        assert restored_provenance.complete is True
+        assert restored_provenance.complete_size == len(old_data)
+        assert restored_provenance.coverage_conflict is False
+        assert store.prune_intent("policy-completed-prune").state == "done"
+
+        replacement = next(
+            record for record in store.sources(key) if record.path == new_path
+        )
+        assert replacement.source_id != old_id
+        assert replacement.acknowledged
+        assert replacement.digest == hashlib.sha256(new_data).hexdigest()
+        replacement_provenance = SourceProvenance.parse(replacement.provenance)
+        assert replacement_provenance.complete is True
+        assert replacement_provenance.complete_size == len(new_data)
+        assert replacement.capture_id is None and replacement.blob_path is None
+        assert replacement_provenance.blob_sha256 is None
+
+    assert new_file.read_bytes() == new_data
 
 
 def test_failed_configuration_is_blocked_not_configured(history: Path, guest: Guest):

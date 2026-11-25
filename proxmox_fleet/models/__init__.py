@@ -20,6 +20,7 @@ from proxmox_fleet.models.state import (
     RemoteRecord,
     VmRecord,
     WarningEntry,
+    WarningGuest,
 )
 
 __all__ = [
@@ -40,4 +41,5 @@ __all__ = [
     "RemoteRecord",
     "VmRecord",
     "WarningEntry",
+    "WarningGuest",
 ]

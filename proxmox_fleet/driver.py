@@ -1271,17 +1271,24 @@ def run_notify_phase(
     trigger in this mode, so an uneventful tick sends nothing. Automatic
     housekeeping failure alerts begin with the twelfth consecutive failed run;
     explicit ``force_notify`` and unrelated notifying warnings still announce.
+    A successful, attempted, non-dry maintenance run additionally announces its
+    typed recovery warnings: they are requested one-time notices that cannot
+    claim failure, and the success itself resets the failure streak.
 
     Returns the rendered briefing body (handy for tests / logging). Never raises
     — notification/history failures must not abort the run.
     """
     allow_housekeeping_alerts = True
+    maintenance_dry_run = False
     if housekeeping_only:
+        maintenance_dry_run = (
+            check or settings.fleet_dry_run or settings.lxc_dry_run
+        )
         decision = housekeeping_alerts.record_run(
             settings.fleet_history_dir,
             failed=state.failed,
             attempted=state.housekeeping_attempted,
-            dry_run=check or settings.fleet_dry_run or settings.lxc_dry_run,
+            dry_run=maintenance_dry_run,
         )
         allow_housekeeping_alerts = decision.allow_automatic
         if decision.warning is not None:
@@ -1302,8 +1309,22 @@ def run_notify_phase(
         )
 
     manual_attention = bool(manual_decision and manual_decision.notify)
+    # Routine housekeeping diagnostics are not notifying. A typed recovery
+    # warning is the exception: it must announce once even though the run
+    # succeeded and therefore reset the failure streak. Skipped-only and
+    # dry-run ticks never qualify, and failures keep the existing 12-run gate.
+    housekeeping_recovery_attention = (
+        housekeeping_only
+        and not state.failed
+        and state.housekeeping_attempted
+        and not maintenance_dry_run
+    )
     warning_attention = any(
-        bool(w.notifying) and (allow_housekeeping_alerts or w.task.lower() != "housekeeping")
+        bool(w.notifying) and (
+            allow_housekeeping_alerts
+            or w.task.lower() != "housekeeping"
+            or housekeeping_recovery_attention
+        )
         for w in state.warnings
     )
     attention = manual_attention or warning_attention

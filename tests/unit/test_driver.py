@@ -4308,6 +4308,94 @@ def _maintenance_failure_state(*, attempted: bool = True) -> FleetState:
     return state
 
 
+def _maintenance_recovery_state(*, notifying: bool = True) -> FleetState:
+    state = _notify_state(
+        fleet_lxc_data=[{
+            "node": "pve-01", "name": "nginx", "id": "120",
+            "app": "", "os": "", "snap": False,
+            "housekeeping": {"status": "Cleaned", "bytes_reclaimed": 4096},
+        }],
+        fleet_warning_log=[{
+            "host": "pve-01/120",
+            "task": "Housekeeping",
+            "warning": (
+                "recovered a completed prune after inode reuse; the new log "
+                "imports from offset zero under a fresh source"
+            ),
+            "notifying": notifying,
+            "guest": {"node": "pve-01", "guest_id": "120", "name": "nginx"},
+        }],
+    )
+    state.housekeeping_attempted = True
+    return state
+
+
+def test_maintenance_successful_recovery_warning_notifies_once(recording_http, tmp_path):
+    """A requested recovery notice must notify even though the run succeeded."""
+    run_notify_phase(
+        settings=_http_settings(recording_http, tmp_path),
+        state=_maintenance_recovery_state(),
+        housekeeping_only=True,
+    )
+
+    posts = _posts(recording_http)
+    assert len(posts) == 1
+    assert posts[0]["path"] == "/notify"
+    payload = json.loads(posts[0]["body"])
+    assert payload["failed"] is False
+    assert "Attention Required" in payload["title"]
+    assert "pve-01/120 (nginx)" in payload["body"]
+    assert "completed prune after inode reuse" in payload["body"]
+    assert _gets(recording_http) == []           # never touches the dead-man
+    assert json.loads(
+        (tmp_path / "housekeeping-alert-state.json").read_text()
+    ) == {"version": 1, "consecutive_failures": 0}
+
+
+def test_maintenance_successful_diagnostics_stay_quiet_with_attempted_run(
+    recording_http, tmp_path,
+):
+    """Only typed notifying warnings escape; routine success stays silent."""
+    run_notify_phase(
+        settings=_http_settings(recording_http, tmp_path),
+        state=_maintenance_recovery_state(notifying=False),
+        housekeeping_only=True,
+    )
+
+    assert recording_http.requests == []
+
+
+@pytest.mark.parametrize("dry_mode", ["check", "fleet_dry_run", "lxc_dry_run"])
+def test_maintenance_recovery_warning_stays_quiet_on_dry_runs(
+    recording_http, tmp_path, dry_mode,
+):
+    overrides = {dry_mode: True} if dry_mode != "check" else {}
+    run_notify_phase(
+        settings=_http_settings(recording_http, tmp_path, **overrides),
+        state=_maintenance_recovery_state(),
+        check=dry_mode == "check",
+        housekeeping_only=True,
+    )
+
+    assert recording_http.requests == []
+
+
+def test_maintenance_recovery_gate_does_not_bypass_failure_suppression(
+    recording_http, tmp_path,
+):
+    """Failures 1-11 keep their existing suppression; recovery is success-only."""
+    run_notify_phase(
+        settings=_http_settings(recording_http, tmp_path),
+        state=_maintenance_failure_state(),
+        housekeeping_only=True,
+    )
+
+    assert recording_http.requests == []
+    assert json.loads(
+        (tmp_path / "housekeeping-alert-state.json").read_text()
+    )["consecutive_failures"] == 1
+
+
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_maintenance_success_is_quiet_but_persisted(recording_http, tmp_path, dry_run):
     """Successful maintenance and audits stay visible without routine notifications."""

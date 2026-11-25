@@ -625,6 +625,13 @@ def test_disk_priority_block_is_bounded_and_reports_history_count():
         )
         for index in range(6)
     ]
+    # Long display hostnames must not defeat the leading block's own budget.
+    for index, warning in enumerate(warnings):
+        warning["guest"] = {
+            "node": "pve-01",
+            "guest_id": str(index),
+            "name": "n" * 200,
+        }
     state = _state(fleet_warning_log=warnings)
     out = render_briefing(state)
     assert len(out) <= 1600
@@ -632,6 +639,217 @@ def test_disk_priority_block_is_bounded_and_reports_history_count():
     assert "more disk warning" in out
     assert out.count("disk space low") <= 3
     assert len(state.warnings) == 6
+
+
+# --------------------------------------------------------------------------- #
+# Warning guest naming: metadata at origin, or a unique legacy record match
+# --------------------------------------------------------------------------- #
+
+def _guest(node="pve-01", guest_id="105", name="homepage"):
+    return {"node": node, "guest_id": guest_id, "name": name}
+
+
+def test_warning_guest_metadata_renders_node_id_and_hostname():
+    out = render_briefing(_state(fleet_warning_log=[dict(
+        host="pve-01/105",
+        task="Alloy compliance",
+        warning="drift detected",
+        guest=_guest(),
+    )]))
+    assert out == (
+        "\n\n**⚠️ Warnings**\n"
+        "- **pve-01/105 (homepage)** at `Alloy compliance`: drift detected"
+    )
+    assert not out.endswith("\n")
+
+
+def test_vm_warning_guest_metadata_renders_node_vmid_and_name():
+    out = render_briefing(_state(fleet_warning_log=[dict(
+        host="my-vm",
+        task="Alloy compliance",
+        warning="drift detected",
+        guest=_guest(guest_id="200", name="my-vm"),
+    )]))
+    assert out == (
+        "\n\n**⚠️ Warnings**\n"
+        "- **pve-01/200 (my-vm)** at `Alloy compliance`: drift detected"
+    )
+
+
+def test_disk_priority_block_names_lxc_and_vm_guests_from_metadata():
+    lxc_warning = _enriched_warning(host="pve-01/135")
+    lxc_warning["guest"] = _guest(guest_id="135")
+    vm_warning = _enriched_warning(
+        base="VM 200 disk space low: 91% used", host="pve-01/vm-200"
+    )
+    vm_warning["guest"] = _guest(guest_id="200", name="my-vm")
+    out = render_briefing(_state(fleet_warning_log=[lxc_warning, vm_warning]))
+
+    assert out.startswith("**⚠️ Disk space**")
+    assert "\n- **pve-01/135 (homepage)** at `disk space`:" in out
+    assert "\n- **pve-01/200 (my-vm)** at `disk space`:" in out
+    assert "**⚠️ Warnings**" not in out
+
+
+def test_warning_guest_metadata_does_not_repeat_the_id_as_hostname():
+    out = render_briefing(_state(fleet_warning_log=[dict(
+        host="pve-01/120",
+        task="Housekeeping",
+        warning="deferred",
+        guest=_guest(guest_id="120", name="120"),
+    )]))
+    assert "\n- **pve-01/120** at `Housekeeping`: deferred" in out
+
+
+def test_legacy_lxc_warning_resolves_unique_current_record():
+    state = _state(
+        fleet_lxc_data=[lxc(node="pve-02", id="105", name="logs", app="", os="")],
+        fleet_warning_log=[
+            dict(host="pve-02/105", task="disk space", warning="rootfs low")
+        ],
+    )
+    out = render_briefing(state)
+    assert "\n- **pve-02/105 (logs)** at `disk space`: rootfs low" in out
+
+
+def test_legacy_warning_with_ambiguous_node_id_stays_raw():
+    """The same vmid in two clusters cannot be named from one host string."""
+    state = _state(
+        fleet_lxc_data=[
+            lxc(node="pve-01", id="101", name="alpha", app="", os=""),
+            lxc(node="pve-01", id="101", name="beta", app="", os=""),
+        ],
+        fleet_warning_log=[
+            dict(host="pve-01/101", task="disk space", warning="rootfs low")
+        ],
+    )
+    section = render_briefing(state).split("**⚠️ Warnings**", 1)[1]
+    assert "\n- **pve-01/101** at `disk space`: rootfs low" in section
+    assert "(alpha)" not in section and "(beta)" not in section
+
+
+def test_legacy_warning_lxc_address_wins_over_vm_sharing_the_id():
+    """``node/id`` is the container address; VMs use ``node/vm-id`` or names."""
+    state = _state(
+        fleet_lxc_data=[lxc(node="pve-01", id="200", name="lxc-guest", app="", os="")],
+        fleet_vm_data=[vm(node="pve-01", vmid="200", name="my-vm")],
+        fleet_warning_log=[
+            dict(host="pve-01/200", task="disk space", warning="rootfs low")
+        ],
+    )
+    section = render_briefing(state).split("**⚠️ Warnings**", 1)[1]
+    assert "\n- **pve-01/200 (lxc-guest)** at `disk space`: rootfs low" in section
+    assert "(my-vm)" not in section
+
+
+def test_legacy_warning_bare_id_is_never_guessed_across_clusters():
+    state = _state(
+        fleet_lxc_data=[lxc(id="101", name="sonarr", app="", os="")],
+        fleet_warning_log=[
+            dict(host="101", task="disk space", warning="rootfs low")
+        ],
+    )
+    section = render_briefing(state).split("**⚠️ Warnings**", 1)[1]
+    assert "\n- **101** at `disk space`: rootfs low" in section
+    assert "(sonarr)" not in section
+
+
+def test_legacy_vm_warning_addressed_by_name_is_named_once():
+    state = _state(
+        fleet_vm_data=[vm(node="pve-01", vmid="200", name="my-vm")],
+        fleet_warning_log=[
+            dict(host="my-vm", task="Alloy compliance", warning="drift")
+        ],
+    )
+    out = render_briefing(state)
+    assert "\n- **pve-01/200 (my-vm)** at `Alloy compliance`: drift" in out
+    assert "my-vm (my-vm)" not in out
+
+
+@pytest.mark.parametrize("host", ["pve-01/vm-200"])
+def test_legacy_vm_warning_address_forms_resolve_to_guest_label(host):
+    state = _state(
+        fleet_vm_data=[vm(node="pve-01", vmid="200", name="my-vm")],
+        fleet_warning_log=[dict(host=host, task="disk space", warning="low")],
+    )
+    assert "\n- **pve-01/200 (my-vm)** at `disk space`: low" in render_briefing(state)
+
+
+def test_legacy_vm_address_ambiguity_stays_raw():
+    state = _state(
+        fleet_vm_data=[
+            vm(node="pve-01", vmid="200", name="alpha"),
+            vm(node="pve-01", vmid="200", name="beta"),
+        ],
+        fleet_warning_log=[
+            dict(host="pve-01/vm-200", task="disk space", warning="low")
+        ],
+    )
+    section = render_briefing(state).split("**⚠️ Warnings**", 1)[1]
+    assert "\n- **pve-01/vm-200** at `disk space`: low" in section
+    assert "(alpha)" not in section and "(beta)" not in section
+
+
+def test_legacy_vm_name_ambiguity_stays_raw():
+    state = _state(
+        fleet_vm_data=[
+            vm(node="pve-01", vmid="200", name="web"),
+            vm(node="pve-02", vmid="300", name="web"),
+        ],
+        fleet_warning_log=[dict(host="web", task="Alloy compliance", warning="drift")],
+    )
+    section = render_briefing(state).split("**⚠️ Warnings**", 1)[1]
+    assert "\n- **web** at `Alloy compliance`: drift" in section
+    assert "(web)" not in section
+
+
+def test_legacy_node_warning_host_is_not_reinterpreted_as_vm_name():
+    state = _state(
+        fleet_node_data=[node("pve-01")],
+        fleet_vm_data=[vm(node="pve-02", vmid="200", name="pve-01")],
+        fleet_warning_log=[
+            dict(host="pve-01", task="node reachability", warning="down")
+        ],
+    )
+    out = render_briefing(state)
+    assert "\n- **pve-01** at `node reachability`: down" in out
+    assert "pve-02/200 (pve-01)" not in out
+
+
+def test_warning_guest_label_sanitizes_and_bounds_guest_name():
+    dirty_name = "/" + "x" * 120 + "`\n" + "evil"
+    state = _state(fleet_warning_log=[dict(
+        host="pve-01/105",
+        task="disk space",
+        warning="rootfs low",
+        guest=_guest(name=dirty_name),
+    )])
+    out = render_briefing(state)
+    line = next(
+        line for line in out.splitlines() if line.startswith("- **pve-01/105 (")
+    )
+    assert "…" in line
+    assert "evil" not in line
+    assert "`" + "x" * 10 not in line
+    assert len(line) < 220
+    assert not out.endswith("\n")
+
+
+def test_warning_guest_metadata_preserves_discord_budget():
+    warnings = [
+        dict(
+            host=f"pve-01/{100 + index}",
+            task="disk space",
+            warning="oversized rootfs " + "w" * 300,
+            guest=_guest(guest_id=str(100 + index), name="n" * 200),
+        )
+        for index in range(25)
+    ]
+    state = _state(fleet_warning_log=warnings)
+    body = prepare_body(state)
+    assert len(body) <= 4000
+    assert body.endswith("\n...")
+    assert not body.endswith("\n")
 
 # --------------------------------------------------------------------------- #
 # GOLDEN parity test — render_briefing == captured discord_briefing.j2 bytes

@@ -25,7 +25,7 @@ from proxmox_fleet.changes import vm_pkg_count as _vm_pkg_count
 from proxmox_fleet.executor import snapshot_failure_warning, snapshot_with_retry
 from proxmox_fleet.flows._pkg import detect_pkg_mgr, kuma_healthy, upgrade_cmd
 from proxmox_fleet.models.settings import GlobalSettings
-from proxmox_fleet.models.state import ErrorEntry, VmRecord, WarningEntry
+from proxmox_fleet.models.state import ErrorEntry, VmRecord, WarningEntry, WarningGuest
 from proxmox_fleet.pkg_detail import parse_upgraded
 from proxmox_fleet.status import vm_rescue_status, vm_should_report, vm_status
 
@@ -96,6 +96,9 @@ def run_vm_update(
                 task="Alloy compliance",
                 warning=result.warning,
                 notifying=True,
+                guest=WarningGuest(
+                    node=node, guest_id=vmid, name=inventory_hostname
+                ),
             ))
 
     api_params: Dict[str, Any] = {
@@ -147,6 +150,9 @@ def run_vm_update(
                             host=f"{node}/vm-{vmid}",
                             task=f"Snapshot {vmid}",
                             warning=snapshot_failure_warning(snap_res),
+                            guest=WarningGuest(
+                                node=node, guest_id=vmid, name=inventory_hostname
+                            ),
                         )
                     )
                     snapshot_failed = True
