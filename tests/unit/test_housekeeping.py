@@ -1536,10 +1536,11 @@ def test_pending_backfill_keeps_effective_config_and_archives_metrics(history: P
     assert source.exists()
 
 
+@pytest.mark.parametrize("prune_proof", ["done", "missing"])
 def test_policy_recovers_completed_prune_inode_reuse_and_notifies(
-    history: Path, guest: Guest
+    history: Path, guest: Guest, prune_proof: str
 ):
-    """A real policy run heals a completed-prune inode reuse and notifies once."""
+    """The policy run rearchives a numeric reuse with or without prune proof."""
     key = GuestKey(CLUSTER, NODE, LXC)
     old_path = "/data/logs/access.log.48"
     new_path = "/data/logs/access.log.31"
@@ -1583,23 +1584,24 @@ def test_policy_recovers_completed_prune_inode_reuse_and_notifies(
             reset_progress=True,
         )
         store.mark_source_acknowledged(key, old_id)
-        intent = PruneIntent(
-            intent_id="policy-completed-prune",
-            key=key,
-            path=old_path,
-            quarantine_path="/var/tmp/fleet-housekeeping-quarantine/policy-completed-prune",
-            device=old_wire["device"],
-            inode=old_wire["inode"],
-            size=len(old_data),
-            mtime_ns=old_wire["mtime_ns"],
-            source_id=old_id,
-            digest=digest,
-            state="pending",
-        )
-        store.record_prune_intent(intent)
-        store.resolve_prune_intent(
-            intent.intent_id, "done", reclaimed_bytes=old_wire["allocated_bytes"]
-        )
+        if prune_proof == "done":
+            intent = PruneIntent(
+                intent_id="policy-completed-prune",
+                key=key,
+                path=old_path,
+                quarantine_path="/var/tmp/fleet-housekeeping-quarantine/policy-completed-prune",
+                device=old_wire["device"],
+                inode=old_wire["inode"],
+                size=len(old_data),
+                mtime_ns=old_wire["mtime_ns"],
+                source_id=old_id,
+                digest=digest,
+                state="pending",
+            )
+            store.record_prune_intent(intent)
+            store.resolve_prune_intent(
+                intent.intent_id, "done", reclaimed_bytes=old_wire["allocated_bytes"]
+            )
 
     # Recreate the next numeric rotation on the pruned file's exact inode.
     new_file = root / new_path.lstrip("/")
@@ -1617,11 +1619,20 @@ def test_policy_recovers_completed_prune_inode_reuse_and_notifies(
         result = _run(guest, settings, base)
 
         assert result.failed is False
-        assert len(result.notifying_warnings) == 1
-        recovery = result.notifying_warnings[0]
-        assert recovery in result.warnings
-        assert old_path in recovery and new_path in recovery
-        assert "completed-prune-inode-reuse" in recovery
+        if prune_proof == "done":
+            assert len(result.notifying_warnings) == 1
+            recovery = result.notifying_warnings[0]
+            assert recovery in result.warnings
+            assert old_path in recovery and new_path in recovery
+            assert "completed-prune-inode-reuse" in recovery
+        else:
+            # A missing capsule is not a deletion proof; the discontinuity is
+            # reported as an independent full rearchive, not as prune recovery.
+            assert len(result.notifying_warnings) == 1
+            recovery = result.notifying_warnings[0]
+            assert "acknowledged-prefix-discontinuity" in recovery
+            assert old_path in recovery and new_path in recovery
+            assert "completed-prune-inode-reuse" not in recovery
         assert result.summary is not None and result.summary.bytes_archived > 0
         # The replacement's bytes reached Loki before any deletion decision.
         assert any(new_path.encode() in body for _path, body, _headers in stub.pushes)
@@ -1631,26 +1642,38 @@ def test_policy_recovers_completed_prune_inode_reuse_and_notifies(
     with CheckpointStore.open(str(checkpoint)) as store:
         restored = store.source(key, old_id)
         assert restored is not None
-        assert restored.path == old_path
         assert restored.digest == digest
         assert restored.acknowledged
         restored_provenance = SourceProvenance.parse(restored.provenance)
         assert restored_provenance.complete is True
         assert restored_provenance.complete_size == len(old_data)
-        assert restored_provenance.coverage_conflict is False
-        assert store.prune_intent("policy-completed-prune").state == "done"
+        if prune_proof == "done":
+            assert restored.path == old_path
+            assert restored_provenance.coverage_conflict is False
+            assert store.prune_intent("policy-completed-prune").state == "done"
+        else:
+            # The historical acknowledgement is kept with its conflict; no
+            # absent or done state is invented for the missing capsule.
+            assert restored_provenance.coverage_conflict is True
+            assert restored.absent is False
+            assert store.prune_intents(key) == []
 
         replacement = next(
-            record for record in store.sources(key) if record.path == new_path
+            record
+            for record in store.sources(key)
+            if record.path == new_path and record.source_id != old_id
         )
         assert replacement.source_id != old_id
         assert replacement.acknowledged
         assert replacement.digest == hashlib.sha256(new_data).hexdigest()
         replacement_provenance = SourceProvenance.parse(replacement.provenance)
+        assert replacement_provenance.generation > restored_provenance.generation
         assert replacement_provenance.complete is True
         assert replacement_provenance.complete_size == len(new_data)
+        assert replacement.decoded_offset == len(new_data)
         assert replacement.capture_id is None and replacement.blob_path is None
         assert replacement_provenance.blob_sha256 is None
+        assert replacement_provenance.lineage_of is None
 
     assert new_file.read_bytes() == new_data
 

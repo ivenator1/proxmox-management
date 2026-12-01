@@ -1990,6 +1990,155 @@ def test_reused_inode_cannot_cross_log_namespaces(env, old_kind: str, new_kind: 
     assert {row["path"] for row in second.covered_files} == {new_path}
 
 
+def test_pbs_api_reused_inode_cannot_cross_access_and_auth_streams(env) -> None:
+    """A reused inode never lends one PBS API stream's ACK to another stream."""
+    guest, _spool, executor, store = env
+    old_path = "/var/log/proxmox-backup/api/access.log.1"
+    new_path = "/var/log/proxmox-backup/api/auth.log.3"
+    old_data = b"access stream history\n"
+    new_data = b"independent auth stream bytes\nsecond line\n"
+    _write(guest, old_path, old_data)
+    with LokiServer() as server:
+        first = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="pbs",
+            files=[_wire(guest, old_path, profile="pbs", log_kind="api")],
+            sleep=lambda _s: None,
+        )
+    assert not first.failed
+    old_record = next(record for record in store.sources(KEY) if record.path == old_path)
+    old_id = old_record.source_id
+    old_provenance = sources.SourceProvenance.parse(old_record.provenance)
+    assert old_record.acknowledged and old_record.digest == hashlib.sha256(old_data).hexdigest()
+    assert old_provenance.complete is True
+
+    _reuse_inode(guest, old_path, new_path, new_data)
+    with LokiServer() as second:
+        result = hi.import_guest_logs(
+            executor, _settings(second.url), store, KEY, name="pbs",
+            files=[_wire(guest, new_path, profile="pbs", log_kind="api")],
+            sleep=lambda _s: None,
+        )
+    assert result.failed is False
+    assert _reconstruct(_iter_entries(second)) == new_data
+    replacement = next(record for record in store.sources(KEY) if record.path == new_path)
+    replacement_provenance = sources.SourceProvenance.parse(replacement.provenance)
+    assert replacement.source_id != old_id
+    assert replacement_provenance.canonical_path == new_path
+    assert replacement.acknowledged
+    assert replacement.digest == hashlib.sha256(new_data).hexdigest()
+    assert replacement_provenance.complete is True
+    assert replacement_provenance.complete_size == len(new_data)
+    # No acknowledgement, digest, frozen blob or lineage is borrowed.
+    assert replacement.capture_id is None and replacement.blob_path is None
+    assert replacement_provenance.blob_sha256 is None
+    assert replacement_provenance.lineage_of is None
+    assert {row["source_id"] for row in result.covered_files} == {replacement.source_id}
+    assert {row["path"] for row in result.covered_files} == {new_path}
+
+    retained = store.source(KEY, old_id)
+    retained_provenance = sources.SourceProvenance.parse(retained.provenance)
+    assert retained.path == old_path
+    assert retained.digest == old_record.digest
+    assert retained.acknowledged
+    assert retained_provenance.complete is True
+    assert retained_provenance.complete_size == old_provenance.complete_size
+    assert retained_provenance.blob_sha256 == old_provenance.blob_sha256
+    assert all(row["source_id"] != old_id for row in result.covered_files)
+
+
+def test_pbs_live_to_closed_numeric_rotation_prefix_discontinuity_rearchives_whole(env) -> None:
+    """An acknowledged live access.log closed as .1 with changed bytes is rearchived."""
+    guest, _spool, executor, store = env
+    old_path = "/var/log/proxmox-backup/api/access.log"
+    new_path = "/var/log/proxmox-backup/api/access.log.1"
+    old_data = b"live api access line\n"
+    new_data = b"rotated api access replacement\nsecond line\nthird line\n"
+    old_file = _write(guest, old_path, old_data)
+    with LokiServer() as server:
+        first = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="pbs-ct",
+            files=[_wire(guest, old_path, profile="pbs", log_kind="api", is_active=True)],
+            sleep=lambda _s: None,
+        )
+    assert first.failed is False
+    old_record = next(record for record in store.sources(KEY) if record.path == old_path)
+    old_id = old_record.source_id
+    old_provenance = sources.SourceProvenance.parse(old_record.provenance)
+    assert old_record.acknowledged
+    assert old_record.digest == hashlib.sha256(old_data).hexdigest()
+    assert old_provenance.complete is True
+
+    # Native rotation closes the live file under a numeric name after its
+    # bytes were replaced with a larger, unrelated body.
+    old_file.write_bytes(new_data)
+    old_file.rename(guest / new_path.lstrip("/"))
+    wire = _wire(guest, new_path, profile="pbs", log_kind="api")
+    assert (wire["device"], wire["inode"]) == (old_record.device, old_record.inode)
+
+    with LokiServer() as second:
+        result = hi.import_guest_logs(
+            executor, _settings(second.url), store, KEY, name="pbs-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert result.failed is False
+    assert result.pending is False
+    assert _reconstruct(_iter_entries(second)) == new_data
+    replacement = next(
+        record for record in store.sources(KEY)
+        if record.path == new_path and record.source_id != old_id
+    )
+    replacement_provenance = sources.SourceProvenance.parse(replacement.provenance)
+    assert replacement_provenance.canonical_path == new_path
+    assert replacement_provenance.generation > old_provenance.generation
+    assert replacement.acknowledged
+    assert replacement.digest == hashlib.sha256(new_data).hexdigest()
+    assert replacement_provenance.complete is True
+    assert replacement_provenance.complete_size == len(new_data)
+    assert replacement.decoded_offset == len(new_data)
+    assert replacement.capture_id is None and replacement.blob_path is None
+    assert replacement_provenance.blob_sha256 is None
+    assert replacement_provenance.lineage_of is None
+    assert replacement.in_initial_manifest is False
+    assert {row["source_id"] for row in result.covered_files} == {replacement.source_id}
+    assert result.covered_files[0]["sha256"] == hashlib.sha256(new_data).hexdigest()
+
+    historical = store.source(KEY, old_id)
+    historical_provenance = sources.SourceProvenance.parse(historical.provenance)
+    assert historical.digest == old_record.digest
+    assert historical.decoded_offset == old_record.decoded_offset
+    assert historical.acknowledged is True
+    assert historical_provenance.canonical_path == old_path
+    assert historical_provenance.generation == old_provenance.generation
+    assert historical_provenance.complete is True
+    assert historical_provenance.complete_size == old_provenance.complete_size
+    assert historical_provenance.raw_sha256 == old_provenance.raw_sha256
+    assert historical_provenance.blob_sha256 == old_provenance.blob_sha256
+    assert historical_provenance.coverage_conflict is True
+    assert historical.absent is False
+    assert store.prune_intents(KEY) == []
+
+    checkpoint = store.path
+    store.close()
+    with CheckpointStore.open(checkpoint) as resumed:
+        with LokiServer() as repeated_server:
+            repeated = hi.import_guest_logs(
+                executor, _settings(repeated_server.url), resumed, KEY, name="pbs-ct",
+                files=[wire], sleep=lambda _s: None,
+            )
+        assert repeated.failed is False
+        assert repeated.bytes_archived == 0
+        assert repeated.warnings == [] and repeated.notifying_warnings == []
+        assert repeated_server.requests == []
+        assert repeated.covered_files == result.covered_files
+        assert len(
+            [
+                record for record in resumed.sources(KEY)
+                if record.path == new_path and record.source_id != old_id
+            ]
+        ) == 1
+        assert resumed.source(KEY, old_id).digest == old_record.digest
+
+
 def test_pbs_same_task_rename_and_append_stays_one_source(env):
     """A legitimate same-UPID rename/append keeps lineage and is not replayed."""
     guest, _spool, executor, store = env
@@ -2556,6 +2705,235 @@ def test_poisoned_completed_prune_inode_reuse_row_recovers(env):
     assert store.source(KEY, old_id).digest == old_record.digest
 
 
+def test_closed_numeric_rotation_prefix_discontinuity_rearchives_whole(env) -> None:
+    """A changed larger letsencrypt.log.2 re-used as .30 is fully rearchived."""
+    guest, _spool, executor, store = env
+    old_path = "/data/logs/letsencrypt.log.2"
+    new_path = "/data/logs/letsencrypt.log.30"
+    old_data = b"first certificate rotation\n"
+    new_data = b"unrelated replacement rotation\nsecond line\nthird line\n"
+    old_file = _write(guest, old_path, old_data)
+    with LokiServer() as server:
+        first = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[_wire(guest, old_path)], sleep=lambda _s: None,
+        )
+    assert first.failed is False
+    old_record = next(record for record in store.sources(KEY) if record.path == old_path)
+    old_id = old_record.source_id
+    old_provenance = sources.SourceProvenance.parse(old_record.provenance)
+    assert old_record.acknowledged
+    assert old_record.digest == hashlib.sha256(old_data).hexdigest()
+    assert old_provenance.complete is True
+
+    # The same inode is rewritten larger and renamed into a later numeric
+    # rotation, disproving append continuity with the acknowledged prefix.
+    old_file.write_bytes(new_data)
+    old_file.rename(guest / new_path.lstrip("/"))
+    wire = _wire(guest, new_path)
+    assert (wire["device"], wire["inode"]) == (old_record.device, old_record.inode)
+
+    with LokiServer() as second:
+        result = hi.import_guest_logs(
+            executor, _settings(second.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert result.failed is False
+    assert result.pending is False
+    assert _reconstruct(_iter_entries(second)) == new_data
+    replacement = next(
+        record for record in store.sources(KEY)
+        if record.path == new_path and record.source_id != old_id
+    )
+    replacement_provenance = sources.SourceProvenance.parse(replacement.provenance)
+    assert replacement_provenance.canonical_path == new_path
+    assert replacement_provenance.generation > old_provenance.generation
+    assert replacement.acknowledged
+    assert replacement.digest == hashlib.sha256(new_data).hexdigest()
+    assert replacement_provenance.complete is True
+    assert replacement_provenance.complete_size == len(new_data)
+    assert replacement.decoded_offset == len(new_data)
+    # Nothing is inherited from the historical generation.
+    assert replacement.capture_id is None and replacement.blob_path is None
+    assert replacement_provenance.blob_sha256 is None
+    assert replacement_provenance.lineage_of is None
+    assert replacement.in_initial_manifest is False
+    assert {row["source_id"] for row in result.covered_files} == {replacement.source_id}
+    assert result.covered_files[0]["sha256"] == hashlib.sha256(new_data).hexdigest()
+
+    historical = store.source(KEY, old_id)
+    historical_provenance = sources.SourceProvenance.parse(historical.provenance)
+    assert historical.digest == old_record.digest
+    assert historical.decoded_offset == old_record.decoded_offset
+    assert historical.acknowledged is True
+    assert historical_provenance.canonical_path == old_path
+    assert historical_provenance.generation == old_provenance.generation
+    assert historical_provenance.complete is True
+    assert historical_provenance.complete_size == old_provenance.complete_size
+    assert historical_provenance.raw_sha256 == old_provenance.raw_sha256
+    assert historical_provenance.blob_sha256 == old_provenance.blob_sha256
+    assert historical_provenance.coverage_conflict is True
+    assert historical.absent is False
+    # A prefix discontinuity never invents an inode-reuse or deletion proof.
+    assert store.prune_intents(KEY) == []
+    assert all(row["source_id"] != old_id for row in result.covered_files)
+
+    checkpoint = store.path
+    store.close()
+    with CheckpointStore.open(checkpoint) as resumed:
+        with LokiServer() as repeated_server:
+            repeated = hi.import_guest_logs(
+                executor, _settings(repeated_server.url), resumed, KEY, name="npm-ct",
+                files=[wire], sleep=lambda _s: None,
+            )
+        assert repeated.failed is False
+        assert repeated.bytes_archived == 0
+        assert repeated.warnings == [] and repeated.notifying_warnings == []
+        assert repeated_server.requests == []
+        assert repeated.covered_files == result.covered_files
+        assert len(
+            [
+                record for record in resumed.sources(KEY)
+                if record.path == new_path and record.source_id != old_id
+            ]
+        ) == 1
+        assert resumed.source(KEY, old_id).digest == old_record.digest
+
+
+def test_poisoned_numeric_discontinuity_row_still_rearchives_full_content(env) -> None:
+    """The earlier build's wrong-path conflict row is healed by a fresh archive."""
+    guest, _spool, executor, store = env
+    old_data = b"archived rotation\n"
+    new_data = b"different replacement contents\nsecond line\n"
+    _write(guest, NPM_OLD_ROTATION, old_data)
+    with LokiServer() as server:
+        first = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[_wire(guest, NPM_OLD_ROTATION)], sleep=lambda _s: None,
+        )
+    assert first.failed is False
+    old_record = next(record for record in store.sources(KEY) if record.path == NPM_OLD_ROTATION)
+    old_id = old_record.source_id
+    old_provenance = sources.SourceProvenance.parse(old_record.provenance)
+
+    _reuse_inode(guest, NPM_OLD_ROTATION, NPM_NEW_ROTATION, new_data)
+    wire = _wire(guest, NPM_NEW_ROTATION)
+    _poison_numeric_reuse(guest, store, old_record, new_path=NPM_NEW_ROTATION, wire=wire)
+    poisoned = store.source(KEY, old_id)
+    assert poisoned is not None and poisoned.path == NPM_NEW_ROTATION
+    assert sources.SourceProvenance.parse(poisoned.provenance).coverage_conflict is True
+
+    with LokiServer() as server:
+        result = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert result.failed is False
+    assert _reconstruct(_iter_entries(server)) == new_data
+    replacement = next(
+        record for record in store.sources(KEY)
+        if record.path == NPM_NEW_ROTATION and record.source_id != old_id
+    )
+    replacement_provenance = sources.SourceProvenance.parse(replacement.provenance)
+    assert replacement_provenance.canonical_path == NPM_NEW_ROTATION
+    assert replacement_provenance.generation > old_provenance.generation
+    assert replacement.acknowledged
+    assert replacement.digest == hashlib.sha256(new_data).hexdigest()
+    assert replacement_provenance.complete is True
+    assert replacement_provenance.complete_size == len(new_data)
+    assert replacement.decoded_offset == len(new_data)
+    assert replacement.capture_id is None and replacement.blob_path is None
+    assert replacement_provenance.blob_sha256 is None
+    assert replacement_provenance.lineage_of is None
+    assert {row["source_id"] for row in result.covered_files} == {replacement.source_id}
+
+    historical = store.source(KEY, old_id)
+    historical_provenance = sources.SourceProvenance.parse(historical.provenance)
+    assert historical.digest == old_record.digest
+    assert historical.decoded_offset == old_record.decoded_offset
+    assert historical.acknowledged is True
+    assert historical_provenance.complete is True
+    assert historical_provenance.complete_size == old_provenance.complete_size
+    assert historical_provenance.coverage_conflict is True
+    assert historical.absent is False
+    assert store.prune_intents(KEY) == []
+
+
+def test_closed_numeric_discontinuity_upload_failure_resumes_from_zero(env) -> None:
+    """A failed replacement upload never borrows the old offset or forks again."""
+    guest, _spool, executor, store = env
+    old_data = b"archived rotation\n"
+    new_data = b"replacement contents after disconnect\nsecond line\nthird line\n"
+    _write(guest, NPM_OLD_ROTATION, old_data)
+    with LokiServer() as server:
+        first = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[_wire(guest, NPM_OLD_ROTATION)], sleep=lambda _s: None,
+        )
+    assert first.failed is False
+    old_record = next(record for record in store.sources(KEY) if record.path == NPM_OLD_ROTATION)
+    old_id = old_record.source_id
+    old_provenance = sources.SourceProvenance.parse(old_record.provenance)
+
+    _reuse_inode(guest, NPM_OLD_ROTATION, NPM_NEW_ROTATION, new_data)
+    wire = _wire(guest, NPM_NEW_ROTATION)
+    with LokiServer(script=[(503, None)] * 3) as failing:
+        blocked = hi.import_guest_logs(
+            executor, _settings(failing.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert blocked.failed is True and blocked.pending is True
+    assert blocked.covered_files == []
+    assert len(failing.requests) == 3
+    pending = store.pending_batch(KEY)
+    assert pending is not None
+    saved_body = pending.body
+
+    replacement = next(
+        record for record in store.sources(KEY)
+        if record.path == NPM_NEW_ROTATION and record.source_id != old_id
+    )
+    replacement_provenance = sources.SourceProvenance.parse(replacement.provenance)
+    assert replacement_provenance.generation > old_provenance.generation
+    # The fresh generation starts at zero with no historical digest or blob.
+    assert replacement.decoded_offset == 0
+    assert replacement.digest is None
+    assert replacement.acknowledged is False
+    assert replacement_provenance.complete is False
+    assert replacement_provenance.complete_size == 0
+    assert replacement.capture_id is None and replacement.blob_path is None
+    assert replacement_provenance.blob_sha256 is None
+    assert replacement_provenance.lineage_of is None
+
+    checkpoint = store.path
+    store.close()
+    with CheckpointStore.open(checkpoint) as resumed:
+        assert resumed.pending_batch(KEY) is not None
+        with LokiServer() as resumed_server:
+            result = hi.import_guest_logs(
+                executor, _settings(resumed_server.url), resumed, KEY, name="npm-ct",
+                files=[wire], sleep=lambda _s: None,
+            )
+        assert result.failed is False and result.pending is False
+        assert resumed_server.requests[0][1] == saved_body
+        assert _reconstruct(_iter_entries(resumed_server)) == new_data
+        replacement_rows = [
+            record for record in resumed.sources(KEY)
+            if record.path == NPM_NEW_ROTATION and record.source_id != old_id
+        ]
+        assert len(replacement_rows) == 1
+        same = resumed.source(KEY, replacement.source_id)
+        assert same is not None
+        assert same.decoded_offset == len(new_data)
+        assert same.digest == hashlib.sha256(new_data).hexdigest()
+        assert same.acknowledged is True
+        assert {row["source_id"] for row in result.covered_files} == {replacement.source_id}
+        assert result.covered_files[0]["sha256"] == hashlib.sha256(new_data).hexdigest()
+        assert resumed.source(KEY, old_id).digest == old_record.digest
+        assert resumed.source(KEY, old_id).acknowledged is True
+        assert resumed.prune_intents(KEY) == []
+
+
 @pytest.mark.parametrize(
     ("proof_state", "proof_digest", "proof_source_id"),
     [
@@ -2566,13 +2944,13 @@ def test_poisoned_completed_prune_inode_reuse_row_recovers(env):
         ("done", None, "unrelated-source-id"),
     ],
 )
-def test_numeric_inode_reuse_without_completed_prune_proof_stays_blocked(
+def test_numeric_inode_reuse_without_completed_prune_proof_gets_independent_rearchive(
     env,
     proof_state: Optional[str],
     proof_digest: Optional[str],
     proof_source_id: Optional[str],
 ) -> None:
-    """Only an exact terminal prune proof can turn a mismatch into a new source."""
+    """A missing or mismatched capsule is never read as deletion proof."""
     guest, _spool, executor, store = env
     old_data = b"archived rotation\n"
     new_data = b"different replacement contents\nsecond line\n"
@@ -2586,14 +2964,19 @@ def test_numeric_inode_reuse_without_completed_prune_proof_stays_blocked(
 
     old_record = next(record for record in store.sources(KEY) if record.path == NPM_OLD_ROTATION)
     old_id = old_record.source_id
+    old_provenance = sources.SourceProvenance.parse(old_record.provenance)
+    capsule = None
+    before = None
     if proof_state is not None:
-        _record_terminal_prune(
+        capsule = _record_terminal_prune(
             store,
             old_record,
             state=proof_state,
             digest=proof_digest,
             source_id=proof_source_id,
         )
+        before = store.prune_intent(capsule.intent_id)
+        assert before is not None
     _reuse_inode(guest, NPM_OLD_ROTATION, NPM_NEW_ROTATION, new_data)
     wire = _wire(guest, NPM_NEW_ROTATION)
 
@@ -2602,25 +2985,209 @@ def test_numeric_inode_reuse_without_completed_prune_proof_stays_blocked(
             executor, _settings(server.url), store, KEY, name="npm-ct",
             files=[wire], sleep=lambda _s: None,
         )
-    assert result.failed is True
-    assert result.covered_files == []
-    assert result.notifying_warnings == []
-    assert server.requests == []
-    assert any(
-        old_id[:12] in warning
-        and NPM_NEW_ROTATION in warning
-        and "prefix verification failed" in warning
-        and "re-probe" in warning
-        for warning in result.warnings
+    assert result.failed is False
+    assert result.pending is False
+    assert not any(
+        "completed-prune-inode-reuse" in warning
+        for warning in result.notifying_warnings
+    )
+    assert _reconstruct(_iter_entries(server)) == new_data
+    replacement = next(
+        record for record in store.sources(KEY)
+        if record.path == NPM_NEW_ROTATION and record.source_id != old_id
+    )
+    replacement_provenance = sources.SourceProvenance.parse(replacement.provenance)
+    assert replacement_provenance.canonical_path == NPM_NEW_ROTATION
+    assert replacement_provenance.generation > old_provenance.generation
+    assert replacement.acknowledged
+    assert replacement.digest == hashlib.sha256(new_data).hexdigest()
+    assert replacement_provenance.complete is True
+    assert replacement_provenance.complete_size == len(new_data)
+    assert replacement.decoded_offset == len(new_data)
+    assert replacement.capture_id is None and replacement.blob_path is None
+    assert replacement_provenance.blob_sha256 is None
+    assert replacement_provenance.lineage_of is None
+    assert replacement.in_initial_manifest is False
+    assert {row["source_id"] for row in result.covered_files} == {replacement.source_id}
+
+    historical = store.source(KEY, old_id)
+    historical_provenance = sources.SourceProvenance.parse(historical.provenance)
+    assert historical.digest == old_record.digest
+    assert historical.decoded_offset == old_record.decoded_offset
+    assert historical.acknowledged is True
+    assert historical_provenance.canonical_path == NPM_OLD_ROTATION
+    assert historical_provenance.generation == old_provenance.generation
+    assert historical_provenance.complete is True
+    assert historical_provenance.complete_size == old_provenance.complete_size
+    assert historical_provenance.raw_sha256 == old_provenance.raw_sha256
+    assert historical_provenance.blob_sha256 == old_provenance.blob_sha256
+    assert historical_provenance.coverage_conflict is True
+    # Neither a missing, pending, absent nor mismatched capsule is upgraded
+    # into an owned-deletion or inode-reuse claim.
+    assert historical.absent is False
+    if capsule is None:
+        assert store.prune_intents(KEY) == []
+    else:
+        assert store.prune_intent(capsule.intent_id) == before
+
+    checkpoint = store.path
+    store.close()
+    with CheckpointStore.open(checkpoint) as resumed:
+        with LokiServer() as repeated_server:
+            repeated = hi.import_guest_logs(
+                executor, _settings(repeated_server.url), resumed, KEY, name="npm-ct",
+                files=[wire], sleep=lambda _s: None,
+            )
+        assert repeated.failed is False
+        assert repeated.bytes_archived == 0
+        assert repeated_server.requests == []
+        assert repeated.covered_files == result.covered_files
+        assert len(
+            [
+                record for record in resumed.sources(KEY)
+                if record.path == NPM_NEW_ROTATION and record.source_id != old_id
+            ]
+        ) == 1
+        assert resumed.source(KEY, old_id).digest == old_record.digest
+        if capsule is not None:
+            assert resumed.prune_intent(capsule.intent_id) == before
+
+
+def test_legacy_split_digest_and_verification_tuple_resumes_append_without_fork(env) -> None:
+    """An old split digest/completion write resumes the tail instead of forking."""
+    guest, _spool, executor, store = env
+    path = "/data/logs/access.log.1"
+    head = b"acknowledged head line\n"
+    tail = b"legitimately appended tail line\n"
+    log = _write(guest, path, head)
+    with LokiServer() as server:
+        first = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="npm-ct",
+            files=[_wire(guest, path)], sleep=lambda _s: None,
+        )
+    assert first.failed is False
+    record = next(record for record in store.sources(KEY) if record.path == path)
+    provenance = sources.SourceProvenance.parse(record.provenance)
+    head_digest = hashlib.sha256(head).hexdigest()
+    assert provenance.complete is True
+    assert provenance.complete_size == len(head)
+    assert provenance.raw_sha256 == head_digest
+    assert record.digest == head_digest
+
+    with log.open("ab") as handle:
+        handle.write(tail)
+    wire = _wire(guest, path)
+    # Simulate an older build's crash between transactions: the larger verified
+    # size was saved, but record.digest and the immutable completion provenance
+    # still describe only the acknowledged head.
+    store.record_source(
+        KEY,
+        record.source_id,
+        SourceIdentity(**wire),
+        provenance=provenance.with_verification(
+            verified_raw_size=len(head) + len(tail), conflict=False
+        ).as_dict(),
+        in_initial_manifest=record.in_initial_manifest,
+        capture_id=record.capture_id,
+        blob_path=record.blob_path,
+        digest=record.digest,
     )
 
-    untrusted = store.source(KEY, old_id)
-    assert untrusted is not None
-    assert untrusted.path == NPM_NEW_ROTATION
-    assert untrusted.digest == old_record.digest
-    assert sources.SourceProvenance.parse(untrusted.provenance).coverage_conflict is True
+    with LokiServer() as second:
+        result = hi.import_guest_logs(
+            executor, _settings(second.url), store, KEY, name="npm-ct",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert result.failed is False
+    assert _reconstruct(_iter_entries(second)) == tail
+    assert {row["path"] for row in result.covered_files} == {path}
+    assert result.covered_files[0]["sha256"] == hashlib.sha256(head + tail).hexdigest()
+    rows = [current for current in store.sources(KEY) if current.path == path]
+    assert len(rows) == 1 and rows[0].source_id == record.source_id
+    final_provenance = sources.SourceProvenance.parse(store.source(KEY, record.source_id).provenance)
+    assert final_provenance.complete_size == len(head) + len(tail)
+    assert final_provenance.verified_raw_size == len(head) + len(tail)
+    assert final_provenance.coverage_conflict is False
+
+    checkpoint = store.path
+    store.close()
+    with CheckpointStore.open(checkpoint) as resumed:
+        with LokiServer() as repeated_server:
+            repeated = hi.import_guest_logs(
+                executor, _settings(repeated_server.url), resumed, KEY, name="npm-ct",
+                files=[wire], sleep=lambda _s: None,
+            )
+        assert repeated.failed is False
+        assert repeated.bytes_archived == 0
+        assert repeated_server.requests == []
+        assert repeated.covered_files == result.covered_files
+        assert len(
+            [current for current in resumed.sources(KEY) if current.path == path]
+        ) == 1
+
+
+@pytest.mark.parametrize(
+    ("path", "profile", "log_kind", "initial_active", "replacement_active", "seeded"),
+    [
+        ("/data/logs/access.log.1", "npm", "application", False, True, True),
+        ("/var/log/proxmox-backup/api/access.log", "pbs", "api", True, False, False),
+    ],
+)
+def test_prefix_discontinuity_rearchive_rejects_active_and_current_paths(
+    env, path: str, profile: str, log_kind: str,
+    initial_active: bool, replacement_active: bool, seeded: bool,
+) -> None:
+    """Only a closed numeric archive may take the independent-rearchive path."""
+    guest, _spool, executor, store = env
+    old_data = b"acknowledged archive\n"
+    new_data = b"replacement with changed, larger bytes\nsecond line\n"
+    if seeded:
+        # A closed archive discovered after the initial manifest has no frozen
+        # blob, so the active probe reaches prefix verification rather than
+        # being skipped as a live tail.
+        _write(guest, "/data/logs/bootstrap.log.1", b"initial manifest seed\n")
+        with LokiServer() as server:
+            seeded_first = hi.import_guest_logs(
+                executor, _settings(server.url), store, KEY, name="guest",
+                files=[_wire(guest, "/data/logs/bootstrap.log.1")],
+                sleep=lambda _s: None,
+            )
+        assert seeded_first.failed is False
+    _write(guest, path, old_data)
+    with LokiServer() as server:
+        first = hi.import_guest_logs(
+            executor, _settings(server.url), store, KEY, name="guest",
+            files=[_wire(
+                guest, path, profile=profile, log_kind=log_kind,
+                is_active=initial_active,
+            )],
+            sleep=lambda _s: None,
+        )
+    assert first.failed is False
+    old_record = next(record for record in store.sources(KEY) if record.path == path)
+    old_id = old_record.source_id
+
+    (guest / path.lstrip("/")).write_bytes(new_data)
+    wire = _wire(
+        guest, path, profile=profile, log_kind=log_kind,
+        is_active=replacement_active,
+    )
+    with LokiServer() as second:
+        result = hi.import_guest_logs(
+            executor, _settings(second.url), store, KEY, name="guest",
+            files=[wire], sleep=lambda _s: None,
+        )
+    assert result.failed is True
+    assert result.covered_files == []
+    assert second.requests == []
+    historical = store.source(KEY, old_id)
+    assert historical is not None
+    assert historical.digest == old_record.digest
+    assert historical.decoded_offset == old_record.decoded_offset
+    assert historical.acknowledged is True
+    assert sources.SourceProvenance.parse(historical.provenance).coverage_conflict is True
     assert not any(
-        record.source_id != old_id and record.path == NPM_NEW_ROTATION
+        record.source_id != old_id and record.path == path
         for record in store.sources(KEY)
     )
 

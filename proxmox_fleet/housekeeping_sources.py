@@ -19,6 +19,7 @@ column) and stays tolerant of missing/foreign keys.
 from __future__ import annotations
 
 import posixpath
+import re
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -35,10 +36,17 @@ __all__ = [
     "lineage_predecessor",
     "logical_identity",
     "next_generation",
+    "plain_numeric_rotation",
     "prefix_complete_for_current",
     "same_generation",
     "same_logical_source",
 ]
+
+# Plain ``.log.N`` names only: no timestamped or compressed rotation may join
+# the recovery path that forks a new generation without a terminal prune proof.
+_NPM_NUMERIC_RE = re.compile(r"\A.+\.log\.\d+\Z")
+_PBS_API_NUMERIC_RE = re.compile(r"\A(?:access|auth)\.log\.\d+\Z")
+_PBS_API_LOG_RE = re.compile(r"\A(access|auth)\.log(?:\.\d+)?\Z")
 
 
 def _is_int(value: Any) -> bool:
@@ -160,6 +168,9 @@ class SourceProvenance:
             blob_sha256=raw_sha256 if frozen else self.blob_sha256,
             blob_decoded_bytes=max(int(decoded_bytes), 0) if frozen else self.blob_decoded_bytes,
             lineage_of=lineage if lineage is not None else self.lineage_of,
+            # The complete raw digest is the newly verified prefix; carrying an
+            # older verified length would split the durable (size, digest) pair.
+            verified_raw_size=max(int(size), 0),
         )
 
     def with_verification(self, *, verified_raw_size: int, conflict: bool) -> "SourceProvenance":
@@ -217,28 +228,54 @@ def _plain_log_path(path: str) -> str:
 
 
 def logical_identity(profile: str, log_kind: str, path: str) -> Optional[str]:
-    """Filename identity: a PBS task UPID or an NPM log's rotation family.
+    """Filename identity: a PBS task UPID, PBS API stream or NPM rotation family.
 
-    Filesystem inode reuse never joins distinct tasks or NPM streams. Numeric,
-    timestamped and compressed NPM rotations retain their directory and base
-    ``.log`` name, so proxy-host-3 and proxy-host-5 cannot share coverage.
-    Other kinds have no filename-embedded identity and return ``None``.
+    Filesystem inode reuse never joins distinct tasks, PBS access/auth streams or
+    NPM streams. Numeric, timestamped and compressed rotations retain their
+    directory and base ``.log`` name, so proxy-host-3 and proxy-host-5 (or
+    ``api/access.log`` and ``api/auth.log``, or two API directories) cannot share
+    coverage. Other kinds have no filename-embedded identity and return ``None``.
     """
     plain = _plain_log_path(path)
     if profile == "pbs" and log_kind == "task":
         return posixpath.basename(plain)
+    if profile == "pbs" and log_kind == "api":
+        # Archive names are ``access.log.N``/``auth.log.N``; the current stream
+        # name is the same base. Keep the observed parent so the log directory
+        # is part of the identity, not just the basename.
+        match = _PBS_API_LOG_RE.match(posixpath.basename(plain))
+        if match is not None:
+            return posixpath.join(posixpath.dirname(plain), f"{match.group(1)}.log")
+        return None
     if profile == "npm" and log_kind == "application":
         if plain.endswith(".log") or NPM_ARCHIVE_RE.match(posixpath.basename(plain)):
             return plain[:plain.rfind(".log") + len(".log")]
     return None
 
 
+def plain_numeric_rotation(profile: str, log_kind: str, path: str) -> bool:
+    """True for a plain (uncompressed, untimestamped) numeric rotation name.
+
+    Only NPM application logs and PBS API ``access``/``auth`` logs use native
+    numeric rotation. Timestamped NPM archives, compressed names and current
+    live names are excluded; callers still check the probe's ``is_active`` and
+    ``current_log_name`` before treating the file as a closed rotation.
+    """
+    name = posixpath.basename(path)
+    if profile == "npm" and log_kind == "application":
+        return _NPM_NUMERIC_RE.match(name) is not None
+    if profile == "pbs" and log_kind == "api":
+        return _PBS_API_NUMERIC_RE.match(name) is not None
+    return False
+
+
 def same_logical_source(profile: str, log_kind: str, path_a: str, path_b: str) -> bool:
     """True unless *path_a* carries an identity that *path_b* does not share.
 
-    Numeric rotations and appends stay in the same family; distinct NPM streams
-    and PBS task UPIDs cannot inherit each other's records. Once an NPM file
-    has a timestamped archive name, only compression may change that name.
+    Numeric rotations and appends stay in the same family; distinct NPM streams,
+    PBS task UPIDs and PBS API access/auth streams (or the same stream name in
+    different directories) cannot inherit each other's records. Once an NPM
+    file has a timestamped archive name, only compression may change that name.
     """
     identified = logical_identity(profile, log_kind, path_a)
     if identified is None:

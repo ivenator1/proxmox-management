@@ -92,6 +92,8 @@ _TASK_REASSIGNED_CODE = "task-identity-reassigned"
 _RELEASED_CAPTURE_MISMATCH_CODE = "released-capture-mismatch"
 #: Stable diagnostic code for a replacement file on a completed prune's inode.
 _COMPLETED_PRUNE_INODE_REUSE_CODE = "completed-prune-inode-reuse"
+#: Stable diagnostic code for an acknowledged numeric rotation being replaced.
+_PREFIX_DISCONTINUITY_CODE = "acknowledged-prefix-discontinuity"
 _APP_BY_PROFILE = {"npm": "nginxproxymanager", "pbs": "proxmox-backup"}
 _VALID_COMPRESSION = ("plain", "gzip", "zstd")
 _VALID_PROFILE = ("npm", "pbs")
@@ -123,10 +125,10 @@ _WIRE_REQUIRED: Tuple[Tuple[str, type], ...] = (
 class ImportResult:
     """Outcome of one acknowledged-import run for a single guest.
 
-    ``notifying_warnings`` repeats successful-run diagnostics (currently the
-    completed-prune inode-reuse recovery) that are also present verbatim in
-    ``warnings``; callers use exact membership to deliver them without turning
-    the run into a failure.
+    ``notifying_warnings`` repeats successful-run diagnostics (the
+    completed-prune inode-reuse and acknowledged prefix-discontinuity
+    recoveries) that are also present verbatim in ``warnings``; callers use
+    exact membership to deliver them without turning the run into a failure.
     """
 
     bytes_archived: int = 0
@@ -1797,13 +1799,362 @@ def _plan_sources(state: _ImportState, wires: Sequence[Dict[str, Any]]) -> List[
 # --------------------------------------------------------------------------- #
 
 
+def _record_verified_prefix(
+    state: _ImportState,
+    record: SourceRecord,
+    provenance: sources.SourceProvenance,
+    *,
+    verified_raw_size: int,
+    digest: str,
+) -> None:
+    """Persist the verification size and raw digest in one atomic source write.
+
+    Splitting these two values previously left a poison tuple (a new verified
+    length with the old digest) after a crash, which every later run then
+    misread as a permanent prefix conflict.
+    """
+    state.store.record_source(
+        state.key, record.source_id, refreshed_identity(record),
+        provenance=provenance.with_verification(
+            verified_raw_size=verified_raw_size, conflict=False
+        ).as_dict(),
+        in_initial_manifest=record.in_initial_manifest,
+        capture_id=record.capture_id, blob_path=record.blob_path,
+        digest=digest,
+    )
+
+
+def _mark_prefix_conflict(
+    state: _ImportState,
+    record: SourceRecord,
+    provenance: sources.SourceProvenance,
+) -> None:
+    """Flag the historical row without touching its ACK, digest or capture."""
+    state.store.record_source(
+        state.key, record.source_id, refreshed_identity(record),
+        provenance=provenance.with_verification(
+            verified_raw_size=provenance.verified_raw_size, conflict=True
+        ).as_dict(),
+        in_initial_manifest=record.in_initial_manifest,
+        capture_id=record.capture_id, blob_path=record.blob_path,
+    )
+
+
+def _fail_prefix_verification(
+    state: _ImportState, plan: _FilePlan, record: SourceRecord, code: str
+) -> None:
+    """Report one unrepairable prefix proof with bounded, content-free text."""
+    detail = (
+        f"the acknowledged {plan.verify_raw_size}-byte prefix no longer matches"
+        if code == "conflict" and plan.verify_raw_size
+        else "the acknowledged prefix could not be re-read completely"
+    )
+    provenance = sources.SourceProvenance.parse(record.provenance)
+    canonical = provenance.canonical_path or record.path
+    location = _bounded(plan.identity.path)
+    if canonical and canonical != plan.identity.path:
+        location += f" (archived identity {_bounded(canonical)})"
+    state.failed = True
+    state.stopped = True
+    state.warnings.append(
+        f"housekeeping import: source {plan.source_id[:12]} at {location} "
+        f"prefix verification failed ({_bounded(code)}): {detail}; "
+        "retained without deletion and blocked pending re-probe"
+    )
+
+
+def _discontinuity_eligible(
+    record: SourceRecord,
+    provenance: sources.SourceProvenance,
+    wire: Optional[Dict[str, Any]],
+) -> bool:
+    """Only a plain, closed, numeric rotation of an acknowledged complete row.
+
+    PBS task logs, current/live names, active probes, compressed/timestamped
+    rotations and unrelated logical families never enter the recovery path.
+    """
+    if wire is None:
+        return False
+    if not record.acknowledged or record.digest is None or not provenance.complete:
+        return False
+    if record.compression != "plain" or wire["compression"] != "plain":
+        return False
+    profile = wire["profile"]
+    log_kind = wire["log_kind"]
+    if record.profile != profile or record.log_kind != log_kind:
+        return False
+    if wire["is_active"] or sources.current_log_name(profile, log_kind, wire["path"]):
+        return False
+    if not sources.identity_compatible(record, wire):
+        return False
+    return sources.plain_numeric_rotation(profile, log_kind, wire["path"])
+
+
+def _existing_discontinuity_successor(
+    records: Sequence[SourceRecord],
+    record: SourceRecord,
+    wire: Dict[str, Any],
+    generation: int,
+) -> Optional[SourceRecord]:
+    """The higher-generation row a previous run already forked for *wire*.
+
+    It must have been created independently: canonical path equal to the
+    observed rotation, same current identity, no capture/blob/manifest
+    inheritance and no coverage conflict of its own.
+    """
+    candidates: List[SourceRecord] = []
+    for candidate in records:
+        if candidate.source_id == record.source_id or candidate.path != wire["path"]:
+            continue
+        if (
+            candidate.device,
+            candidate.inode,
+            candidate.size,
+            candidate.mtime_ns,
+        ) != (wire["device"], wire["inode"], wire["size"], wire["mtime_ns"]):
+            continue
+        if (
+            candidate.compression != wire["compression"]
+            or candidate.profile != wire["profile"]
+            or candidate.log_kind != wire["log_kind"]
+        ):
+            continue
+        if candidate.capture_id is not None or candidate.blob_path is not None:
+            continue
+        if candidate.in_initial_manifest:
+            continue
+        candidate_provenance = sources.SourceProvenance.parse(candidate.provenance)
+        if (
+            candidate_provenance.coverage_conflict
+            or candidate_provenance.canonical_path != wire["path"]
+            or candidate_provenance.generation <= generation
+        ):
+            continue
+        if not sources.identity_compatible(candidate, wire):
+            continue
+        candidates.append(candidate)
+    return max(
+        candidates,
+        key=lambda candidate: (
+            sources.SourceProvenance.parse(candidate.provenance).generation,
+            candidate.updated_ns,
+        ),
+        default=None,
+    )
+
+
+def _next_discontinuity_generation(
+    records: Sequence[SourceRecord],
+    record: SourceRecord,
+    provenance: sources.SourceProvenance,
+    wire: Dict[str, Any],
+    base_id: str,
+) -> int:
+    """A generation strictly above every row this rotation could supersede."""
+    generation = max(int(provenance.generation), 1) + 1
+    for candidate in records:
+        if not (
+            candidate.source_id == record.source_id
+            or candidate.path == wire["path"]
+            or candidate.source_id == base_id
+            or candidate.source_id.startswith(base_id + ".g")
+        ):
+            continue
+        candidate_generation = sources.SourceProvenance.parse(candidate.provenance).generation
+        generation = max(generation, candidate_generation + 1)
+    return generation
+
+
+def _create_discontinuity_successor(
+    state: _ImportState,
+    records: Sequence[SourceRecord],
+    record: SourceRecord,
+    provenance: sources.SourceProvenance,
+    wire: Dict[str, Any],
+) -> SourceRecord:
+    """Fork one independent current-file generation with nothing inherited."""
+    base_id = base_source_id(wire["profile"], wire["log_kind"], wire["path"])
+    existing_ids = [candidate.source_id for candidate in records]
+    generation = _next_discontinuity_generation(
+        records, record, provenance, wire, base_id
+    )
+    if base_id in existing_ids:
+        base_id, suffix_generation = sources.next_generation(existing_ids, base_id)
+        generation = max(generation, suffix_generation)
+    fresh_provenance = sources.SourceProvenance.fresh(
+        wire, None, generation=generation
+    ).as_dict()
+    return state.store.record_source(
+        state.key,
+        base_id,
+        _identity(wire),
+        provenance=fresh_provenance,
+        in_initial_manifest=False,
+        capture_id=None,
+        blob_path=None,
+        digest=None,
+        reset_progress=True,
+    )
+
+
+def _adopt_discontinuity_plan(
+    plan: _FilePlan, record: SourceRecord, wire: Dict[str, Any]
+) -> None:
+    """Rebuild *plan* so the independent row is imported from its own offset."""
+    complete_for_current = sources.prefix_complete_for_current(record, wire)
+    read_wire = _select_read_wire(record, None, wire, complete_for_current)
+    plan.source_id = record.source_id
+    plan.identity = refreshed_identity(record)
+    plan.read_wire = read_wire
+    plan.raw_size = 0
+    if read_wire is not None:
+        plan.raw_size = (
+            read_wire["length"] if "blob_path" in read_wire else read_wire["size"]
+        )
+    plan.start_offset = record.decoded_offset
+    plan.line_number = record.line_number or 1
+    plan.fragment_index = record.fragment_index or 0
+    plan.active_prefix = bool(wire["is_active"])
+    plan.in_initial_manifest = record.in_initial_manifest
+    plan.complete_for_current = complete_for_current
+    plan.lineage_predecessor = None
+    plan.verify_raw_size = 0
+    plan.verify_raw_sha256 = None
+
+
+def _adopt_existing_discontinuity_successor(
+    state: _ImportState,
+    plan: _FilePlan,
+    record: SourceRecord,
+    provenance: sources.SourceProvenance,
+) -> bool:
+    """Resume a previously forked generation without re-reading or re-forking."""
+    if plan.wire is None or plan.verify_raw_sha256 is None:
+        return False
+    if not provenance.coverage_conflict:
+        return False
+    if not _discontinuity_eligible(record, provenance, plan.wire):
+        return False
+    successor = _existing_discontinuity_successor(
+        list(state.store.sources(state.key)),
+        record,
+        plan.wire,
+        provenance.generation,
+    )
+    if successor is None:
+        return False
+    _adopt_discontinuity_plan(plan, successor, plan.wire)
+    return True
+
+
+def _recover_prefix_discontinuity(
+    state: _ImportState,
+    plan: _FilePlan,
+    record: SourceRecord,
+    provenance: sources.SourceProvenance,
+) -> bool:
+    """Fork or resume an independent generation after a proven prefix reset."""
+    if plan.wire is None or plan.verify_raw_sha256 is None or plan.verify_raw_size <= 0:
+        return False
+    if plan.active_prefix or not _discontinuity_eligible(record, provenance, plan.wire):
+        return False
+    records = list(state.store.sources(state.key))
+    successor = _existing_discontinuity_successor(
+        records, record, plan.wire, provenance.generation
+    )
+    created = successor is None
+    if successor is None:
+        successor = _create_discontinuity_successor(
+            state, records, record, provenance, plan.wire
+        )
+    old_source_id = plan.source_id
+    old_location = plan.identity.path
+    canonical = provenance.canonical_path or record.path
+    if canonical and canonical != old_location:
+        old_location += f" (archived identity {_bounded(canonical)})"
+    prefix_size = plan.verify_raw_size
+    _adopt_discontinuity_plan(plan, successor, plan.wire)
+    if not created and provenance.coverage_conflict:
+        # The previous run already reported this fork; only the durable
+        # independent generation is resumed.
+        return True
+    archived_from = "from offset 0" if created else "from its durable independent offset"
+    message = (
+        f"housekeeping import: recovered acknowledged prefix discontinuity "
+        f"({_PREFIX_DISCONTINUITY_CODE}): source {old_source_id[:12]} at "
+        f"{_bounded(old_location)} no longer matches its saved {prefix_size}-byte "
+        "prefix; its historical acknowledgement, provenance and digest are retained "
+        "with a coverage conflict, and the closed numeric rotation is re-archived "
+        f"independently (independent full rearchive) as {successor.source_id[:12]} "
+        f"{archived_from} without inherited acknowledgement, digest, capture or blob"
+    )
+    state.warnings.append(message)
+    state.notifying_warnings.append(message)
+    return True
+
+
+def _active_closed_numeric_drift(
+    record: SourceRecord,
+    provenance: sources.SourceProvenance,
+    wire: Optional[Dict[str, Any]],
+) -> bool:
+    """An archived closed numeric rotation must not turn into an active tail.
+
+    Current live log names remain owned by the live reader, but a numeric
+    archive name that was already acknowledged and is now reported active is
+    a probe conflict: it fails closed instead of silently skipping verification.
+    """
+    if wire is None or not wire["is_active"]:
+        return False
+    if not record.acknowledged or record.digest is None or not provenance.complete:
+        return False
+    if record.compression != "plain" or wire["compression"] != "plain":
+        return False
+    profile = wire["profile"]
+    log_kind = wire["log_kind"]
+    if record.profile != profile or record.log_kind != log_kind:
+        return False
+    if sources.current_log_name(profile, log_kind, wire["path"]):
+        return False
+    if not sources.identity_compatible(record, wire):
+        return False
+    return sources.plain_numeric_rotation(profile, log_kind, wire["path"])
+
+
 def _prepare_live_input(executor: Executor, state: _ImportState, plan: _FilePlan) -> bool:
     """Prove saved raw prefixes before rename/append/resume coverage is reused."""
     if plan.wire is None or (plan.read_wire is not None and "blob_path" in plan.read_wire):
         return True
-    if plan.read_wire is None and not plan.complete_for_current:
-        return True  # Active tail remains owned by the live reader.
     if plan.complete_for_current and plan.verify_raw_sha256 is None:
+        return True
+    if plan.read_wire is None and not plan.complete_for_current:
+        wire = plan.wire
+        assert wire is not None
+        active_numeric = (
+            wire["is_active"]
+            and wire["compression"] == "plain"
+            and not sources.current_log_name(wire["profile"], wire["log_kind"], wire["path"])
+            and sources.plain_numeric_rotation(
+                wire["profile"], wire["log_kind"], wire["path"]
+            )
+        )
+        if not active_numeric:
+            return True  # Active tail remains owned by the live reader.
+        record = state.store.source(state.key, plan.source_id)
+        assert record is not None
+        if state.stop_for_deadline():
+            return False
+        provenance = sources.SourceProvenance.parse(record.provenance)
+        if _active_closed_numeric_drift(record, provenance, wire):
+            _mark_prefix_conflict(state, record, provenance)
+            state.failed = True
+            state.stopped = True
+            state.warnings.append(
+                f"housekeeping import: source {plan.source_id[:12]} at "
+                f"{_bounded(plan.identity.path)} closed numeric rotation is active; "
+                "retained without deletion and blocked pending re-probe"
+            )
+            return False
         return True
     record = state.store.source(state.key, plan.source_id)
     assert record is not None
@@ -1811,6 +2162,24 @@ def _prepare_live_input(executor: Executor, state: _ImportState, plan: _FilePlan
         # No provenance is written from a partial proof: the next run re-reads
         # and verifies the whole current file again.
         return False
+    provenance = sources.SourceProvenance.parse(record.provenance)
+    if _adopt_existing_discontinuity_successor(state, plan, record, provenance):
+        # A previous run already proved the reset and durably forked this row;
+        # do not re-read the old prefix or fork a second generation.
+        return True
+    immutable_digest = provenance.raw_sha256 if provenance.complete else None
+    if immutable_digest is not None and not _SHA256_RE.match(immutable_digest):
+        immutable_digest = None
+    complete_size = provenance.complete_size
+    complete_prefix: Any = None
+    if immutable_digest is not None and (
+        plan.verify_raw_size != complete_size
+        or plan.verify_raw_sha256 != immutable_digest
+    ):
+        # The plan may be checking a newer (or stale) tuple than the immutable
+        # completion proof; hash that prefix too so a crash-split tuple can be
+        # distinguished from a real discontinuity without another read.
+        complete_prefix = hashlib.sha256()
     try:
         prefix = hashlib.sha256()
         position = 0
@@ -1823,49 +2192,66 @@ def _prepare_live_input(executor: Executor, state: _ImportState, plan: _FilePlan
                     break
                 if position < plan.verify_raw_size:
                     prefix.update(chunk[:plan.verify_raw_size - position])
+                if complete_prefix is not None and position < complete_size:
+                    complete_prefix.update(chunk[:complete_size - position])
                 position += len(chunk)
             digest = raw.sha256
-        provenance = sources.SourceProvenance.parse(record.provenance)
+        if state.stop_for_deadline():
+            return False
+        prefix_digest = prefix.hexdigest()
+        if complete_prefix is not None:
+            complete_digest = complete_prefix.hexdigest()
+        elif immutable_digest is not None and plan.verify_raw_size == complete_size:
+            complete_digest = prefix_digest
+        else:
+            complete_digest = None
         if plan.verify_raw_sha256 is not None and (
-            position < plan.verify_raw_size or prefix.hexdigest() != plan.verify_raw_sha256
+            position < plan.verify_raw_size or prefix_digest != plan.verify_raw_sha256
         ):
-            state.store.record_source(
-                state.key, record.source_id, refreshed_identity(record),
-                provenance=provenance.with_verification(
-                    verified_raw_size=provenance.verified_raw_size, conflict=True
-                ).as_dict(),
-                in_initial_manifest=record.in_initial_manifest,
-                capture_id=record.capture_id, blob_path=record.blob_path,
+            immutable_proven = (
+                immutable_digest is not None
+                and complete_digest == immutable_digest
+                and position >= complete_size
             )
-            raise RemoteSourceError("acknowledged source prefix changed", code="conflict")
-        state.store.record_source(
-            state.key, record.source_id, refreshed_identity(record),
-            provenance=provenance.with_verification(verified_raw_size=position, conflict=False).as_dict(),
-            in_initial_manifest=record.in_initial_manifest,
-            capture_id=record.capture_id, blob_path=record.blob_path,
+            if (
+                immutable_proven
+                and position >= plan.verify_raw_size
+                and record.decoded_offset <= complete_size
+                and record.digest == immutable_digest
+            ):
+                # The only split tuple this can be: the verified length moved
+                # but the saved digest is still the immutable completion digest.
+                # Repair the tuple atomically and let the normal tail resume.
+                _record_verified_prefix(
+                    state, record, provenance,
+                    verified_raw_size=position, digest=digest,
+                )
+                return True
+            _mark_prefix_conflict(state, record, provenance)
+            complete_prefix_unproven = (
+                immutable_digest is not None
+                and (position < complete_size or complete_digest is None)
+            )
+            if (
+                position >= plan.verify_raw_size
+                and not immutable_proven
+                and not complete_prefix_unproven
+                and _recover_prefix_discontinuity(state, plan, record, provenance)
+            ):
+                return True
+            _fail_prefix_verification(state, plan, record, "conflict")
+            return False
+        _record_verified_prefix(
+            state, record, provenance,
+            verified_raw_size=position, digest=digest,
         )
-        state.store.set_source_digest(state.key, record.source_id, digest)
         return True
     except (HousekeepingStreamError, OSError) as exc:
         # Bounded source id + typed code: enough to find the failing row without
-        # exposing any shell, credential or log content.
-        code = _bounded(getattr(exc, "code", None) or type(exc).__name__)
-        detail = (
-            f"the acknowledged {plan.verify_raw_size}-byte prefix no longer matches"
-            if code == "conflict" and plan.verify_raw_size
-            else "the acknowledged prefix could not be re-read completely"
-        )
-        provenance = sources.SourceProvenance.parse(record.provenance)
-        canonical = provenance.canonical_path or record.path
-        location = _bounded(plan.identity.path)
-        if canonical and canonical != plan.identity.path:
-            location += f" (archived identity {_bounded(canonical)})"
-        state.failed = True
-        state.stopped = True
-        state.warnings.append(
-            f"housekeeping import: source {plan.source_id[:12]} at {location} "
-            f"prefix verification failed ({code}): {detail}; "
-            "retained without deletion and blocked pending re-probe"
+        # exposing any shell, credential or log content.  Transport and
+        # conflict exceptions never enter the recovery path above.
+        _fail_prefix_verification(
+            state, plan, record, _bounded(getattr(exc, "code", None) or type(exc).__name__)
         )
         return False
 
@@ -2151,8 +2537,8 @@ def _mark_complete(
         in_initial_manifest=record.in_initial_manifest,
         capture_id=record.capture_id,
         blob_path=record.blob_path,
+        digest=raw_sha,
     )
-    state.store.set_source_digest(state.key, plan.source_id, raw_sha)
     state.store.mark_source_acknowledged(state.key, plan.source_id)
 
 
